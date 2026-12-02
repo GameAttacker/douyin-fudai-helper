@@ -17,6 +17,7 @@
 #import "FudaiPanel.h"
 #import "FudaiUI.h"
 #import "FudaiScan.h"
+#import "FudaiScan+V2.h"
 #import <UIKit/UIKit.h>
 
 #pragma mark - 福袋 Fragment 登记(0.7.21 方法⑤数据源)

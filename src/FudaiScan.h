@@ -138,5 +138,9 @@ extern BOOL FuIsOwnChrome(UIView *view);
 + (NSString *)extractCodeFromLotteryModel;
 /// 是否处于福袋 H5 面板
 + (BOOL)lotteryPanelShowing;
+/// 遍历窗口视图树(深度优先,block 返回 stop=YES 剪枝)
++ (void)walkFrom:(UIView *)root block:(void (^)(UIView *view, NSInteger depth, BOOL *stop))block;
+/// 当前福袋的结构化条件数组(数据模型直读)
++ (NSArray *)currentLotteryConditions;
 
 @end
