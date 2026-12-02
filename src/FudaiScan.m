@@ -208,7 +208,16 @@ static BOOL fuDanmakuInferAllowed = NO;
     return [chain componentsJoinedByString:@" < "];
 }
 
+// 福袋 Fragment 登记表(Tweak.x hook componentMount 登记/componentUnmount 清理)。
+// 前置声明:looksLikeLiveRoom 用「Fragment 还活着」作为直播间的铁证——
+// 16:30 实测福袋 H5 面板全屏打开瞬间,topVC 链短暂不含 Live/Room/HTS 关键词,
+// 误判「不在直播间」→ 引擎离开房间 → 开奖等待作废 + 同一福袋重复发口令。
+static NSMutableArray *sLotteryFragments = nil;
+
 + (BOOL)looksLikeLiveRoom {
+    // 只要福袋 Fragment 还活着(componentUnmount 会清),就一定还在直播间,
+    // 不受 H5 面板全屏/转场对 VC 链探测的干扰。
+    if (sLotteryFragments.count > 0) return YES;
     NSString *chain = [self topViewControllerClassChain];
     NSArray *roomKeys = @[@"Live", @"Room", @"HTS"];
     for (NSString *key in roomKeys) {
@@ -1716,7 +1725,7 @@ static BOOL sCommentBusy = NO;
 // 方法⑤数据源:Tweak.x hook IESLiveLotteryFragment 时登记实例。
 // Fragment 是直播间福袋业务组件,持有 store(currentLottery 口令/参与状态)与
 // lotteryItemClick(官方"点福袋"入口)。进新房间会触发新的 componentMount,自然更新。
-static NSMutableArray *sLotteryFragments = nil;
+// (登记表静态声明前移到 looksLikeLiveRoom 前,那边要用它判"是否还在直播间")
 
 + (void)noteLotteryFragment:(id)fragment {
     if (!fragment) return;

@@ -74,6 +74,9 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 
 @property (strong, nonatomic) NSDate *drawWaitUntil;   // 开奖后等待截止(阶段B) / 等开奖安全网(阶段A)
 @property (assign, nonatomic) BOOL awaitingDraw;       // YES=阶段A等开奖(倒计时读官方实时) NO=阶段B开奖后等待
+@property (strong, nonatomic) NSDate *notLiveSince;    // 连续"非直播间"起点(leaveRoom 防抖)
+@property (copy, nonatomic) NSString *lastJoinSig;     // 最近参与福袋的签名(跨房间保留,防误判换房后重复发口令)
+@property (strong, nonatomic) NSDate *lastJoinAt;      // 最近参与时刻
 @property (strong, nonatomic) NSDate *joinedAt;        // 本轮参与成功时刻(防参与后立刻误判新福袋)
 @property (assign, nonatomic) BOOL popupDismissed;     // 开奖结果弹窗是否已确认关闭(成功打标记,不再每拍烧线程)
 @property (assign, nonatomic) BOOL drawReported;
@@ -186,9 +189,16 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     // 1/12:总开关关 或 非直播间 → 静默(不扫描、不注入、不点按)
     BOOL live = cfg.master && [FudaiScan looksLikeLiveRoom];
     if (!live) {
+        // 防抖:福袋 H5 面板全屏打开/房间转场瞬间,VC 链和视图关键词可能短暂落空,
+        // 16:30 实测参与成功 2s 后被误判「非直播间」→ 离开房间 → 开奖等待作废,
+        // 还把同一福袋当新房重新发口令。连续 3s(约6拍)仍非直播间才真离开。
+        if (!self.notLiveSince) self.notLiveSince = [NSDate date];
+        if ([[NSDate date] timeIntervalSinceDate:self.notLiveSince] < 3.0) return;
         if (self.stage != FuV2StageIdle) [self leaveRoom];
+        self.notLiveSince = nil;
         return;
     }
+    self.notLiveSince = nil;
     if (self.stage == FuV2StageIdle) [self enterRoom];
 
     // 仅检测模式:只观测不点按、不划走(面板开关与巡逻模式都认)
@@ -533,6 +543,21 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         [self beginDrawWait];
         return;
     }
+    // 16:30 实测:误判换房(误离开又进房)后,同一福袋 ordered 尚未刷成 1,
+    // 又发了一遍口令(评论重复刷屏)。记住最近参与的签名,3 分钟内命中同一福袋
+    // → 不再发口令,直接等开奖。签名跨房间保留(enterRoom 不清)。
+    {
+        NSString *sig = [self bagSignature:snap];
+        if (self.lastJoinSig && self.lastJoinAt &&
+            [sig isEqualToString:self.lastJoinSig] &&
+            [[NSDate date] timeIntervalSinceDate:self.lastJoinAt] < 180.0) {
+            FuLog(@"本福袋近期已参与过(签名命中,防口令重复),直接等开奖");
+            self.roundHandled = YES;
+            self.roundJoined = YES;
+            [self beginDrawWait];
+            return;
+        }
+    }
 
     // 6/7:逐条件按开关判定,任一不满足立刻划走
     if ([snap[@"unknown"] boolValue]) {
@@ -674,6 +699,8 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     self.roundJoined = YES;
     self.roundHandled = YES;
     self.joinedAt = [NSDate date];   // 参与成功后短时间内不认「新福袋」(数据模型 ordered 滞后)
+    self.lastJoinSig = self.roundSignature;   // 跨房间保留:防误判换房后对同一福袋重复发口令
+    self.lastJoinAt = self.joinedAt;
     [[FudaiConfig shared] bumpJoin];
     self.joinedInRoom += 1;
     [self beginDrawWait];
