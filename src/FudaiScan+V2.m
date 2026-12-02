@@ -258,6 +258,10 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
     BOOL ok = [FudaiScan tapJoinButtonViaJS:FuV2JoinKeys()];
     if (!ok) ok = [FudaiScan tapJoinButtonAtPanelBottom];
     if (!ok) ok = [FudaiScan tapJoinButtonMatching:FuV2JoinKeys() minYRatio:0.35];
+    // 关键:Lynx 自绘面板里上面三种 UI 兜底候选恒 0,但 H5 注入其实已真实点中
+    // 「参与福袋」(日志 clicked:参与福袋)——只是 tapJoinButtonViaJS 异步返回 NO。
+    // 用打点标记确认,避免引擎误判失败空转几十秒、错过参与时间窗。
+    if (!ok) ok = [FudaiScan joinClickedRecently];
     return ok;
 }
 

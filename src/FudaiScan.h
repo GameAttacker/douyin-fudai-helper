@@ -134,6 +134,16 @@ extern BOOL FuIsOwnChrome(UIView *view);
 + (BOOL)tapJoinButtonViaJS:(NSArray<NSString *> *)keywords;
 /// 面板底部参与按钮(UI 树兜底)
 + (BOOL)tapJoinButtonAtPanelBottom;
+/// 清屏画面唤醒:单击视频画面中上部,让抖音显示被隐藏的福袋浮标/评论等 UI。
+/// 仅在可见文本为空且未发现福袋时调用,内部自带节流。返回是否成功发出触摸。
++ (BOOL)wakeClearedLiveUI;
+
+/// H5 注入是否刚点中过「参与福袋」按钮(异步 JS 回调打标记,引擎据此确认参与成功,
+/// 避免 Lynx 自绘面板 UI 树候选恒 0 时引擎误判失败空转几十秒)。window=5s。
++ (BOOL)joinClickedRecently;
+/// 进新房时清掉参与点击标记,防快速切台时旧房间的标记让新房误判参与成功。
++ (void)resetJoinClicked;
+
 /// 当前登记的福袋 Fragment(nil=不在福袋房间/未 hook 到)
 + (id)currentLotteryFragment;
 /// 数据模型直读口令

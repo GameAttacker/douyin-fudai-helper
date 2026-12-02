@@ -10,6 +10,9 @@
 static const NSInteger kMaxWalkNodes = 8000;
 static const NSInteger kMaxWalkDepth = 60;
 
+// H5 注入真实点中「参与福袋」的时刻(异步 JS 回调打点),引擎据此确认参与成功。
+static NSDate *sJoinClickedAt = nil;
+
 const NSInteger FudaiUITagMin = 209530;
 const NSInteger FudaiUITagMax = 209539;
 
@@ -639,6 +642,9 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
         static NSDate *lastClickedLog = nil, *lastMissLog = nil;
         NSDate *n2 = [NSDate date];
         if ([desc hasPrefix:@"clicked"]) {
+            // 打标记供引擎确认「参与按钮已真实点中」。Lynx 自绘面板 UI 树候选恒 0,
+            // v2JoinLottery 的 UI 兜底永远失败;若不看这个标记,引擎会空转几十秒重试。
+            sJoinClickedAt = n2;
             if (!lastClickedLog || [n2 timeIntervalSinceDate:lastClickedLog] > 8.0) {
                 lastClickedLog = n2;
                 FuLog(@"H5注入:已点击参与按钮「%@」(等待 userHasOrdered 确认)", desc);
@@ -651,6 +657,32 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
         }
     }];
     return NO;
+}
+
+// H5 注入是否刚点中过「参与福袋」(5s 窗口)。引擎 v2JoinLottery 的 UI 兜底在
+// Lynx 自绘面板里候选恒 0,只能靠这个标记确认「按钮真的点下去了」,否则空转几十秒。
++ (BOOL)joinClickedRecently {
+    if (!sJoinClickedAt) return NO;
+    return [[NSDate date] timeIntervalSinceDate:sJoinClickedAt] <= 5.0;
+}
+
++ (void)resetJoinClicked { sJoinClickedAt = nil; }
+
+// 清屏画面唤醒:抖音双击/长按会隐藏所有 UI(福袋浮标/评论入口一起消失),
+// 单击视频画面中上部可恢复。只在引擎确认「在直播间、可见文本为空、未发现福袋」
+// 时调用,内部 6s 节流防连点(连点会触发点赞/进度拖动)。避开底部评论栏与顶部主播区。
++ (BOOL)wakeClearedLiveUI {
+    static NSDate *lastWake = nil;
+    NSDate *now = [NSDate date];
+    if (lastWake && [now timeIntervalSinceDate:lastWake] < 6.0) return NO;
+    lastWake = now;
+    UIWindow *win = [self keyWindow];
+    if (!win) return NO;
+    CGFloat w = CGRectGetWidth(win.bounds), h = CGRectGetHeight(win.bounds);
+    // y=42% 屏高:直播画面中部偏上,既避开顶部主播/关注区,也避开底部输入框/礼物栏
+    BOOL ok = [self tapScreenPoint:CGPointMake(w * 0.5, h * 0.42)];
+    if (ok) FuLog(@"清屏画面:已单击视频画面唤醒 UI(福袋浮标/评论)");
+    return ok;
 }
 
 // 0.7.27:开奖结果弹窗自动关闭。0.7.26 实测:福袋开奖后 H5 弹出
@@ -1573,17 +1605,21 @@ static NSMutableArray *sLotteryFragments = nil;
                 (floatView.window == win || floatView.superview != nil)) {
                 return f;   // 浮标在窗口上:当前房间,最可信
             }
-            // 浮标不存在或暂时不在窗口:作为兜底候选。
-            // 必须确认 store 挂着一个「未开奖」的 currentLottery——防止切到无福袋房间时
-            // 旧 Fragment 还没 unmount 被误判成当前房间有福袋(那会白白等一轮闸门)。
-            // 不要求 remainTime>0:数据还在异步加载时对象已在,交给 Analyze 的数据就绪闸门等。
+            // 浮标不存在或暂时不在窗口(清屏/数据未渲染):作为兜底候选。
+            // 实测(12:42:00)Fragment 已 componentMount 登记,但浮标未上屏且
+            // store.currentLottery 还在异步加载(nil)——旧逻辑 `if(!lottery)continue`
+            // 把它过滤成 hasModel=NO,引擎立刻判「无福袋」划走,福袋根本没等到。
+            // 现在切房清理靠 componentUnmount→forgetLotteryFragment(已验证每个房间
+            // 只剩 1 个实例),不再靠这里的 lottery 非空保护。数据是否就绪交给 Analyze
+            // 的「数据就绪闸门」判定,这里只要实例还活着且未开奖就算当前房间候选。
             id lottery = [f valueForKeyPath:@"store.currentLottery"];
-            if (!lottery) continue;
-            id drawn = nil;
-            @try { drawn = [lottery valueForKey:@"realDrawTime"]; } @catch (NSException *e) { }
             BOOL alreadyDrawn = NO;
-            if ([drawn isKindOfClass:[NSDate class]]) alreadyDrawn = YES;
-            if ([drawn isKindOfClass:[NSNumber class]] && [drawn longLongValue] > 0) alreadyDrawn = YES;
+            if (lottery) {
+                id drawn = nil;
+                @try { drawn = [lottery valueForKey:@"realDrawTime"]; } @catch (NSException *e) { }
+                if ([drawn isKindOfClass:[NSDate class]]) alreadyDrawn = YES;
+                if ([drawn isKindOfClass:[NSNumber class]] && [drawn longLongValue] > 0) alreadyDrawn = YES;
+            }
             if (!alreadyDrawn && !fallback) fallback = f;
         } @catch (NSException *e) { }
     }

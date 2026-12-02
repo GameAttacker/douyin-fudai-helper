@@ -67,6 +67,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 @property (strong, nonatomic) NSDate *lastActionAt;
 @property (strong, nonatomic) NSDate *dataReadySince;  // 福袋数据首次就绪时刻(等 remain/条件填齐)
 @property (assign, nonatomic) BOOL codeJoinTriggered;   // 本轮口令成功后是否已直触参与
+@property (assign, nonatomic) BOOL clearedWakeDone;     // 本房是否已做过清屏唤醒(避免反复点画面)
 
 @property (strong, nonatomic) NSDate *drawWaitUntil;   // 开奖后等待截止
 @property (assign, nonatomic) BOOL drawReported;
@@ -237,6 +238,8 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     self.actionStep = 0;
     self.dataReadySince = nil;
     self.codeJoinTriggered = NO;
+    self.clearedWakeDone = NO;
+    [FudaiScan resetJoinClicked];   // 新房间清掉上一房的 H5 参与点击标记
     self.drawWaitUntil = nil;
     self.drawReported = NO;
     self.wonThisRoom = NO;
@@ -366,8 +369,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     if (hasBag) {
         self.bagGoneSince = nil;
         self.bagSeen = YES;
-        NSString *sig = [NSString stringWithFormat:@"%@|%@|%@|%@",
-                         snap[@"conditionText"], snap[@"remain"], snap[@"codeText"], snap[@"drawn"]];
+        NSString *sig = [self bagSignature:snap];
         if (!self.roundHandled || ![sig isEqualToString:self.roundSignature]) {
             self.bagRound += 1;
             self.roundHandled = NO;
@@ -399,10 +401,21 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         return;
     }
 
-    // 进房后先给 bagDetectDelaySec 让福袋浮标/数据模型渲染,再叠加 bagWaitSec 宽限。
-    // 日志实证:Fragment 11:20:11 已登记,但旧逻辑 11:20:16(满8s)就划走,此时福袋其实还没就绪。
+    // bug1 清屏画面:用户双击/长按隐藏了直播 UI,福袋浮标和评论入口一起消失,
+    // 视图文本抓不到。表现为「可见文本为空 + 宽限快要到期还没发现福袋」。
+    // 这时先单击画面中上部唤醒 UI,再重新计宽限给它一次检测机会(只做一次)。
     NSTimeInterval stayed = [[NSDate date] timeIntervalSinceDate:self.roomEnteredAt];
     NSTimeInterval grace = cfg.bagDetectDelaySec + cfg.bagWaitSec;
+    NSString *joinedText = [FudaiScan joinedTextsLimit:12] ?: @"";
+    BOOL looksCleared = joinedText.length == 0 && ![FudaiScan hasVisibleViewMatching:FuV2BagKeys()];
+    if (looksCleared && !self.clearedWakeDone && stayed >= cfg.bagDetectDelaySec) {
+        self.clearedWakeDone = YES;
+        if ([FudaiScan wakeClearedLiveUI]) {
+            FuLog(@"清屏画面:尝试唤醒后重新计时检测");
+            self.roomEnteredAt = [NSDate date];   // 给唤醒后的 UI 渲染留完整宽限
+            return;
+        }
+    }
     if (stayed >= grace) {
         [self swipeAway:[NSString stringWithFormat:@"进房等 %lds+宽限 %lds 内未发现福袋",
                          (long)cfg.bagDetectDelaySec, (long)cfg.bagWaitSec]];
@@ -435,6 +448,17 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         if (waited < maxWait) {
             [self logOnce:@"福袋数据未就绪(剩余/条件未填齐),等待渲染…"];
             return;
+        }
+        // 超时仍未就绪:若疑似清屏(文本为空、浮标未上屏),先点一次画面唤醒 UI,
+        // 给一轮完整等待;否则才划走。覆盖「Fragment 已登记但被清屏挡住数据渲染」的场景。
+        if (!self.clearedWakeDone) {
+            NSString *joinedText = [FudaiScan joinedTextsLimit:12] ?: @"";
+            if (joinedText.length == 0 && [FudaiScan wakeClearedLiveUI]) {
+                self.clearedWakeDone = YES;
+                self.dataReadySince = [NSDate date];
+                FuLog(@"清屏画面:数据未就绪,唤醒 UI 后再等一轮");
+                return;
+            }
         }
         [self logOnce:@"福袋数据等待超时仍未就绪,跳过本房"];
         [self swipeAway:@"福袋数据长时间未就绪"];
@@ -616,8 +640,9 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         return;
     }
 
-    // 等待期内发现新福袋 → 回到扫描/分析
-    [self checkDrawWaitNewRound];
+    // 等待期内发现新福袋 → 回到扫描/分析。切了阶段就必须 return,
+    // 否则下面 drawWaitUntil 已被清空,会被当成「等待结束」立刻划走(实测 bug3)。
+    if ([self checkDrawWaitNewRound]) return;
 
     if (!self.drawWaitUntil) {
         // 没设等待(参数 0)或已结束 → 划走
@@ -635,20 +660,40 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 }
 
 // 新一轮判定:复用到参与的切换,弹窗关闭后立即调用而非等心跳
-- (void)checkDrawWaitNewRound {
-    if (self.stage != FuV2StageDrawWait) return;
+// 返回 YES 表示已切到新福袋阶段,调用方必须立即 return,不能再执行开奖等待的划走逻辑。
+- (BOOL)checkDrawWaitNewRound {
+    if (self.stage != FuV2StageDrawWait) return NO;
     NSDictionary *snap = [FudaiScan v2LotterySnapshot];
     if ([snap[@"hasModel"] boolValue] && ![snap[@"drawn"] boolValue]) {
-        NSString *sig = [NSString stringWithFormat:@"%@|%@|%@|%@",
-                         snap[@"conditionText"], snap[@"remain"], snap[@"codeText"], snap[@"drawn"]];
-        if (![sig isEqualToString:self.roundSignature]) {
+        // 签名绝不能含 remain(剩余秒数每拍递减)——否则同一福袋下一拍签名必变,
+        // 被误判成「新福袋」→ 切回 Analyze → 紧接着 drawWaitUntil 被清空而划走。
+        NSString *sig = [self bagSignature:snap];
+        BOOL sameBag = [sig isEqualToString:self.roundSignature];
+        // 本轮刚参与、数据模型仍是「已参与且未开奖」→ 就是当前这个福袋在等开奖,
+        // 不是新福袋。必须满足「签名变了」且「不是本轮已参与态」才认新轮。
+        BOOL thisRoundOrdered = [snap[@"ordered"] integerValue] == 1;
+        if (!sameBag && !thisRoundOrdered) {
             FuLogKey(@"开奖等待期发现新福袋,立即参与");
             self.drawWaitUntil = nil;
             self.roundHandled = NO;
+            self.roundJoined = NO;
             self.roundSignature = sig;
+            self.actionStep = 0;
+            self.sentCode = nil;
+            self.codeJoinTriggered = NO;
+            self.dataReadySince = nil;
             self.stage = FuV2StageAnalyze;
+            return YES;
         }
     }
+    return NO;
+}
+
+// 福袋稳定签名:用于识别「是不是同一个福袋」。绝不含 remain/drawn 等每拍变化的字段,
+// 否则倒计时一走签名就变,会被误判成新福袋而错误重启/划走。
+- (NSString *)bagSignature:(NSDictionary *)snap {
+    return [NSString stringWithFormat:@"%@|%@|%@",
+            snap[@"conditionText"] ?: @"", snap[@"codeText"] ?: @"", snap[@"ordered"] ?: @"-1"];
 }
 
 #pragma mark - 日志与对外文本
