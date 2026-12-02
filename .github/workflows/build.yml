@@ -1,0 +1,124 @@
+name: Build deb (Fudai V2)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # 自动发 Release 必须有写权限
+
+jobs:
+  build:
+    name: Theos (rootful + rootless)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # 用 ref 名而非固定 commit SHA:即使历史被 force push 重写,
+          # 也能取到当前 main/tag,避免 "couldn't find remote ref"
+          ref: ${{ github.ref }}
+
+      - name: Install Theos
+        uses: Randomblock1/theos-action@v1
+        with:
+          theos-src: https://github.com/theos/theos
+
+      - name: Toolchain sanity
+        run: |
+          set -e
+          echo "THEOS=$THEOS"
+          ls "$THEOS/sdks" || true
+          # arm64e 需要较新的 iPhoneOS SDK,缺失时补一个
+          if ! ls "$THEOS/sdks"/iPhoneOS*.sdk >/dev/null 2>&1; then
+            echo "no SDK, downloading"
+            mkdir -p /tmp/sdkdl
+            curl -fsSL -o /tmp/sdkdl/sdks.tar.xz https://github.com/theos/sdks/archive/refs/heads/master.tar.xz
+            tar -xJf /tmp/sdkdl/sdks.tar.xz -C /tmp/sdkdl
+            mkdir -p "$THEOS/sdks"
+            cp -r /tmp/sdkdl/sdks-master/iPhoneOS*.sdk "$THEOS/sdks/"
+          fi
+          ls "$THEOS/sdks"
+
+      # 核心改动 1：自动提取版本号。如果是推 main，读 control 文件；如果是打 Tag，读 Tag 名
+      - name: Read Version
+        id: get_version
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG_NAME="${{ github.ref_name }}"
+            VERSION="${TAG_NAME#v}"
+          else
+            VERSION=$(grep '^Version:' control | awk '{print $2}')
+            TAG_NAME="v$VERSION"
+          fi
+          
+          echo "VERSION=$VERSION" >> $GITHUB_ENV
+          echo "TAG_NAME=$TAG_NAME" >> $GITHUB_ENV
+          echo "Detected Version: $VERSION, Tag: $TAG_NAME"
+          
+          # 强行把 control 里的版本同步，保证编译出来的 deb 版本一致
+          sed -i -E "s/^Version:.*/Version: ${VERSION}/" control
+          grep '^Version:' control
+
+      # 依次打有根/无根两个包并各自存档:
+      #  有根包 iphoneos-arm  -> /usr/lib     (传统有根越狱,如 iOS 14)
+      #  无根包 iphoneos-arm64 -> /var/jb      (relaxin/Dopamine 等)
+      # 两次构建会覆盖同名 deb,所以每次打包后立即 cp 到独立目录。
+      - name: Collect artifacts
+        run: |
+          set -e
+          mkdir -p out stage_rootful stage_rootless
+
+          # 第一步重打有根包,单独存档
+          make clean
+          make package FINALPACKAGE=1 DEBUG=0
+          cp -v packages/*.deb "stage_rootful/"
+
+          # 第二步重打无根包,单独存档
+          make clean
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless DEBUG=0
+          cp -v packages/*.deb "stage_rootless/"
+
+          # 统一改名为 有根/无根 两种,便于用户按越狱环境选用
+          cp -v stage_rootful/*.deb  "out/com.zhipu.fudaihelper_v2_${VERSION}_rootful.deb"
+          cp -v stage_rootless/*.deb "out/com.zhipu.fudaihelper_v2_${VERSION}_rootless.deb"
+
+          ls -la out
+          sha256sum out/*.deb
+          for d in out/*.deb; do
+            echo "=== $d ==="
+            dpkg-deb -I "$d" | grep -E 'Package|Version|Architecture'
+          done
+
+      - name: Upload rootful deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: fudaihelper-rootful-deb
+          retention-days: 14
+          path: out/*rootful.deb
+          if-no-files-found: error
+
+      - name: Upload rootless deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: fudaihelper-rootless-deb
+          retention-days: 14
+          path: out/*rootless.deb
+          if-no-files-found: error
+
+      # 只要推了 main,或者推了 tag,统统发 Release(同时附带两个包)
+      - name: Publish release
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG_NAME }}
+          name: Release ${{ env.TAG_NAME }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            out/*rootful.deb
+            out/*rootless.deb
