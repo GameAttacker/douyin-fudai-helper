@@ -1,11 +1,14 @@
 name: Build deb (Fudai V2)
 
 on:
+  # 放宽为「任意分支 push」都自动构建。
+  # 原配置只监听 main:若仓库默认分支叫 master/其他,或文件被上传到别的分支,
+  # 改动就不会触发,只能手动点 Run workflow —— 这正是"更新文件不自动打包"的常见原因。
   push:
-    branches: [ main ]
-    tags: [ 'v*' ]
-  pull_request:
+  # 手动触发保留(方便临时补包)
   workflow_dispatch:
+  # PR 也构建做校验,但按下面的 if 不会发 Release
+  pull_request:
 
 permissions:
   contents: write   # 自动发 Release 必须有写权限
@@ -15,11 +18,20 @@ jobs:
     name: Theos (rootful + rootless)
     runs-on: ubuntu-latest
     steps:
+      # 触发诊断:每次运行都能看到"为什么触发/推到哪个分支/默认分支叫什么"
+      - name: Diagnose trigger
+        run: |
+          echo "event         : ${{ github.event_name }}"
+          echo "ref           : ${{ github.ref }}"
+          echo "ref_name      : ${{ github.ref_name }}"
+          echo "default_branch: ${{ github.event.repository.default_branch }}"
+          echo "actor         : ${{ github.actor }}"
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
           # 用 ref 名而非固定 commit SHA:即使历史被 force push 重写,
-          # 也能取到当前 main/tag,避免 "couldn't find remote ref"
+          # 也能取到当前分支/tag,避免 "couldn't find remote ref"
           ref: ${{ github.ref }}
 
       - name: Install Theos
@@ -43,7 +55,7 @@ jobs:
           fi
           ls "$THEOS/sdks"
 
-      # 核心改动 1：自动提取版本号。如果是推 main，读 control 文件；如果是打 Tag，读 Tag 名
+      # 自动提取版本号。推默认分支读 control 文件;推 Tag 读 Tag 名
       - name: Read Version
         id: get_version
         run: |
@@ -54,12 +66,12 @@ jobs:
             VERSION=$(grep '^Version:' control | awk '{print $2}')
             TAG_NAME="v$VERSION"
           fi
-          
+
           echo "VERSION=$VERSION" >> $GITHUB_ENV
           echo "TAG_NAME=$TAG_NAME" >> $GITHUB_ENV
           echo "Detected Version: $VERSION, Tag: $TAG_NAME"
-          
-          # 强行把 control 里的版本同步，保证编译出来的 deb 版本一致
+
+          # 强行把 control 里的版本同步,保证编译出来的 deb 版本一致
           sed -i -E "s/^Version:.*/Version: ${VERSION}/" control
           grep '^Version:' control
 
@@ -74,7 +86,7 @@ jobs:
           rm -rf out stage_rootful stage_rootless packages
           mkdir -p out stage_rootful stage_rootless
 
-          # 第一步重打有根包(iponeos-arm),单独存档
+          # 第一步重打有根包(iphoneos-arm),单独存档
           make clean
           rm -rf packages
           make package FINALPACKAGE=1 DEBUG=0
@@ -86,7 +98,7 @@ jobs:
           make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless DEBUG=0
           cp -v packages/*iphoneos-arm64.deb "stage_rootless/"
 
-          # 统一改名为 有根/无根 两种,用明确单文件复制,避免多源 cp 报错
+          # 统一改名,用明确单文件复制,避免多源 cp 报错
           cp -v stage_rootful/*iphoneos-arm.deb   "out/com.zhipu.fudaihelper_v2_${VERSION}_rootful.deb"
           cp -v stage_rootless/*iphoneos-arm64.deb "out/com.zhipu.fudaihelper_v2_${VERSION}_rootless.deb"
 
@@ -113,9 +125,10 @@ jobs:
           path: out/*rootless.deb
           if-no-files-found: error
 
-      # 只要推了 main,或者推了 tag,统统发 Release(同时附带两个包)
+      # 推默认分支(main/master/其他)或 v* tag 才发 Release;
+      # 不写死 main,避免默认分支改名后"包打出来了却没上传 Release"。
       - name: Publish release
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        if: github.ref_name == github.event.repository.default_branch || startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG_NAME }}
