@@ -308,7 +308,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     if (textChanged) {
         [[FudaiConfig shared] bumpRoom];
         FuLogKey(@"切台成功(房间已变):%@ → %@ · 福袋%@", self.roomIdentity, now,
-                 bagGone ? @"已消失" : [NSString stringWithFormat:@"剩余 %ld→%lds(不阻塞换房)",
+                 bagGone ? @"已消失" : [NSString stringWithFormat:@"剩余 %lds(不阻塞换房)",
                                         (long)newRemain]);
         [self enterRoom];
         return;
