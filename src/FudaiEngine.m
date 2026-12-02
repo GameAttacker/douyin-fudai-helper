@@ -182,9 +182,26 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     // 仅检测模式:只观测不点按、不划走(面板开关与巡逻模式都认)
     if (cfg.detectOnly || cfg.patrolMode == FuPatrolModeDetectOnly) {
         NSDictionary *snap = [FudaiScan v2LotterySnapshot];
-        if ([snap[@"hasModel"] boolValue] || [FudaiScan hasVisibleViewMatching:FuV2BagKeys()]) {
-            [self logOnce:[NSString stringWithFormat:@"仅检测:发现福袋(剩余%@s,条件%@)",
-                           snap[@"remain"], snap[@"conditionText"] ?: @"?"]];
+        BOOL hasBag = [snap[@"hasModel"] boolValue] || [FudaiScan hasVisibleViewMatching:FuV2BagKeys()];
+        if (hasBag) {
+            // 去重签名必须稳定:不含剩余秒数/条件对象内存地址,否则每 0.5s 刷一条。
+            // 只用条件类型+口令摘要,一个福袋只报一次。
+            NSMutableArray *kinds = [NSMutableArray array];
+            if ([snap[@"code"] boolValue])     [kinds addObject:@"口令"];
+            if ([snap[@"follow"] boolValue])   [kinds addObject:@"关注"];
+            if ([snap[@"share"] boolValue])    [kinds addObject:@"分享"];
+            if ([snap[@"fansClub"] boolValue]) [kinds addObject:@"粉丝团"];
+            NSInteger dc = [snap[@"diamondCost"] integerValue];
+            if (dc > 0) [kinds addObject:[NSString stringWithFormat:@"花钻%ld", (long)dc]];
+            if (!kinds.count) [kinds addObject:@"未知条件"];
+            NSString *code = snap[@"codeText"];
+            NSString *sig = [NSString stringWithFormat:@"仅检测:发现福袋[%@]%@(不参与,要抢请把巡逻模式切到自动参与/全自动巡逻)",
+                             [kinds componentsJoinedByString:@"+"],
+                             code.length ? [NSString stringWithFormat:@" 口令:%@", code] : @""];
+            [self logOnce:sig];
+        } else {
+            // 福袋消失:清签名,便于同房间下一个福袋再报一次
+            self.lastLogSig = nil;
         }
         return;
     }
@@ -580,11 +597,13 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     [lines addObject:@"===== 抖音福袋助手 V2 诊断 ====="];
     [lines addObject:[NSString stringWithFormat:@"版本: %@ (build %@)", FUDAI_VER, FUDAI_BUILD]];
     [lines addObject:[NSString stringWithFormat:@"当前:%@  阶段:%@", [self stateSummary], FuV2StageName(self.stage)]];
+    [lines addObject:[NSString stringWithFormat:@"巡逻模式:%@  仅检测开关:%d  ← 两者任一为「仅检测」都只观测不参与",
+                      FuPatrolModeName(cfg.patrolMode), cfg.detectOnly]];
     [lines addObject:[NSString stringWithFormat:@"房间:第 %ld 轮 · 本房参与 %ld 次 · 开奖等待 %@",
                       (long)self.bagRound, (long)self.joinedInRoom,
                       self.drawWaitUntil ? [NSString stringWithFormat:@"%.0fs", [self.drawWaitUntil timeIntervalSinceDate:[NSDate date]]] : @"无"]];
     [lines addObject:@"-- 开关 --"];
-    [lines addObject:[NSString stringWithFormat:@"主开关:%d 仅检测:%d 口令:%d 关注:%d 分享:%d 粉丝团:%d 花钻:%d 钻石红包:%d 秒抢:%d 静默:%d",
+    [lines addObject:[NSString stringWithFormat:@"主开关:%d 仅检测开关:%d 口令:%d 关注:%d 分享:%d 粉丝团:%d 花钻:%d 钻石红包:%d 秒抢:%d 静默:%d",
                       cfg.master, cfg.detectOnly, cfg.codeCommentAuto, cfg.autoFollow, cfg.autoShare,
                       cfg.autoJoinFansClub, cfg.allowDiamondSpend, cfg.diamondRedpackAuto,
                       cfg.instantGrab, cfg.quietLog]];
