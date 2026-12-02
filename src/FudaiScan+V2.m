@@ -117,9 +117,11 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
 }
 
 + (NSString *)v2RoomIdentity {
-    // 注意:不能用 contentOffset 做指纹——抖音信息流是同一个 UIScrollView,
-    // 上下滑只是 offset 变化,旧实现把滚动误判成「换房间成功」,福袋其实没变。
-    // 改用「VC链 + 可见文本特征(主播名/标题区)」,真换房时文本必然变。
+    // VC链 + 可见文本特征(主播名/标题区) + 信息流页号兜底。
+    // 11:43 实测:no-text 房间文本抓不到、VC链又同类,连续几间指纹全一样,
+    // 导致切台校验永远不过(日志刷「切台校验未通过,重划」,offset 一路涨)。
+    // 页号用 round(offset/pageHeight):动画中跨页才变,亚像素抖动不会误判。
+    // 假切台不会因此误判——引擎 stepSwipe 还有 bagChanged(福袋消失/剩余回升)二次校验。
     NSString *vc = [FudaiScan topViewControllerClassChain] ?: @"?";
     NSString *text = [FudaiScan joinedTextsLimit:120] ?: @"";
     // 抓主播名:多个直播间共有「本场点赞/退出直播/直播广场」等噪音,去掉后取前 40 字
@@ -136,7 +138,29 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
         if (feat.length > 60) *stop = YES;
     }];
     if (!feat.length) [feat appendString:@"no-text"];
-    return [NSString stringWithFormat:@"%@|%@", vc, feat];
+
+    // 信息流页号兜底(仅纵向大容器,和 switchToNextRoom 同一筛选条件)
+    NSString *page = @"";
+    UIWindow *win = [FudaiScan keyWindow];
+    if (win) {
+        __block UIScrollView *feed = nil;
+        __block CGFloat bestArea = 0;
+        [FudaiScan walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+            if (![view isKindOfClass:[UIScrollView class]]) return;
+            UIScrollView *sv = (UIScrollView *)view;
+            CGSize s = sv.bounds.size;
+            if (s.width < 200 || s.height < 200) return;
+            if (sv.contentSize.height <= s.height * 1.2) return;
+            if (sv.contentSize.width > s.width * 1.05) return;
+            CGFloat area = s.width * s.height;
+            if (area > bestArea) { bestArea = area; feed = sv; }
+        }];
+        if (feed && feed.bounds.size.height > 1) {
+            NSInteger pageIdx = (NSInteger)round(feed.contentOffset.y / feed.bounds.size.height);
+            page = [NSString stringWithFormat:@"|p%ld", (long)pageIdx];
+        }
+    }
+    return [NSString stringWithFormat:@"%@|%@%@", vc, feat, page];
 }
 
 + (NSDictionary *)v2LotterySnapshot {

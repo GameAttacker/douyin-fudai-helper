@@ -1557,25 +1557,37 @@ static NSMutableArray *sLotteryFragments = nil;
 }
 
 + (id)currentLotteryFragment {
-    // 取第一个「还持有 store 且浮标还在窗口上」的实例。
-    // 必须验证可见性:切房间后旧 Fragment 的 store 还在,只按 store 取会一直返回
-    // 上一个房间的福袋(表现为剩余时间连续递减、反复划走却永远同一个福袋)。
+    // 取当前房间的福袋 Fragment。可见性只是「优先级」,不是硬门槛:
+    // 实测(11:41:33)Fragment 已 componentMount 登记,但浮标异步渲染还没挂到 window,
+    // 旧逻辑直接 continue → hasModel=NO → 引擎判「无福袋」过早划走,福袋根本没等到。
+    // 切房后旧 Fragment 缓存的问题改由 componentUnmount→forgetLotteryFragment 清理,
+    // 再加引擎 stepSwipe 的「剩余时间回升」校验兜底,不再靠浮标可见性一刀切。
     UIWindow *win = [self keyWindow];
+    id fallback = nil;   // 浮标还没上屏,但 store 还在的实例(最可能是当前房刚加载)
     for (id f in sLotteryFragments ?: @[]) {
         @try {
             if (![f respondsToSelector:@selector(store)] || ![f valueForKey:@"store"]) continue;
             UIView *floatView = nil;
             @try { floatView = [f valueForKey:@"lotteryFloatingView"]; } @catch (NSException *e) { }
-            if ([floatView isKindOfClass:[UIView class]]) {
-                if (floatView.window == win || floatView.superview != nil) return f;
-                continue;   // 有浮标但不在窗口上 = 已离房,跳过
+            if ([floatView isKindOfClass:[UIView class]] &&
+                (floatView.window == win || floatView.superview != nil)) {
+                return f;   // 浮标在窗口上:当前房间,最可信
             }
-            // 没有浮标属性:退而求其次,按 store.currentLottery.remainTime 是否有效判断
+            // 浮标不存在或暂时不在窗口:作为兜底候选。
+            // 必须确认 store 挂着一个「未开奖」的 currentLottery——防止切到无福袋房间时
+            // 旧 Fragment 还没 unmount 被误判成当前房间有福袋(那会白白等一轮闸门)。
+            // 不要求 remainTime>0:数据还在异步加载时对象已在,交给 Analyze 的数据就绪闸门等。
             id lottery = [f valueForKeyPath:@"store.currentLottery"];
-            if (lottery) return f;
+            if (!lottery) continue;
+            id drawn = nil;
+            @try { drawn = [lottery valueForKey:@"realDrawTime"]; } @catch (NSException *e) { }
+            BOOL alreadyDrawn = NO;
+            if ([drawn isKindOfClass:[NSDate class]]) alreadyDrawn = YES;
+            if ([drawn isKindOfClass:[NSNumber class]] && [drawn longLongValue] > 0) alreadyDrawn = YES;
+            if (!alreadyDrawn && !fallback) fallback = f;
         } @catch (NSException *e) { }
     }
-    return nil;
+    return fallback;
 }
 
 + (void)forgetLotteryFragment:(id)fragment {
