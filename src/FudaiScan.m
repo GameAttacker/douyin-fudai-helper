@@ -36,6 +36,8 @@ BOOL FuIsOwnChrome(UIView *view) {
 + (void)evalJSInPanelWebViews:(NSString *)js completion:(void (^)(NSString *desc, id result))done;
 + (BOOL)tapJoinButtonViaJS:(NSArray<NSString *> *)keywords;
 + (void)dismissLotteryResultPopupViaJS;
++ (void)dismissLotteryResultPopupForce:(void (^)(BOOL clicked))done;
++ (void)dismissLotteryPopupExec:(void (^)(BOOL clicked))done;
 + (void)dumpPanelDomOnce;
 + (BOOL)lotteryPanelShowing;
 // 0.7.25 多条件福袋
@@ -661,6 +663,15 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
     NSDate *now = [NSDate date];
     if (lastTry && [now timeIntervalSinceDate:lastTry] < 3.0) return;
     lastTry = now;
+    [self dismissLotteryPopupExec:nil];
+}
+
+// 开奖瞬间强制关窗:不受 3s 节流限制,回调告知是否真的点中「知道了」
++ (void)dismissLotteryResultPopupForce:(void (^)(BOOL clicked))done {
+    [self dismissLotteryPopupExec:done];
+}
+
++ (void)dismissLotteryPopupExec:(void (^)(BOOL clicked))done {
     NSString *js = @"(function(){"
         "var b=document.body;"
         "var t=b?(b.innerText||b.textContent||''):'';"
@@ -686,7 +697,8 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
         "})()";
     [self evalJSInPanelWebViews:js
                      completion:^(NSString *desc, id result) {
-        if ([desc hasPrefix:@"clicked"]) {
+        BOOL clicked = [desc hasPrefix:@"clicked"];
+        if (clicked) {
             static NSDate *lastOk = nil;
             NSDate *n2 = [NSDate date];
             if (!lastOk || [n2 timeIntervalSinceDate:lastOk] > 5.0) {
@@ -695,6 +707,7 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
             }
         }
         // nf=无弹窗,none=无 WebView:静默,不打日志
+        if (done) done(clicked);
     }];
 }
 
