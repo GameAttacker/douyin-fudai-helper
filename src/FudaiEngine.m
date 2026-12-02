@@ -68,6 +68,8 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 @property (strong, nonatomic) NSDate *participateSince; // 本轮参与阶段起点(超时熔断用)
 @property (strong, nonatomic) NSDate *dataReadySince;  // 福袋数据首次就绪时刻(等 remain/条件填齐)
 @property (assign, nonatomic) BOOL codeJoinTriggered;   // 本轮口令成功后是否已直触参与
+@property (assign, nonatomic) BOOL commentPending;      // 口令评论链路进行中(点入口→输入→发送→验证→收起),未回调前禁止推进
+@property (strong, nonatomic) NSDate *panelDelayUntil;  // 评论输入面板收起前禁止打开福袋面板(防「取消」/toggle 互相误关)
 @property (assign, nonatomic) BOOL clearedWakeDone;     // 本房是否已做过清屏唤醒(避免反复点画面)
 
 @property (strong, nonatomic) NSDate *drawWaitUntil;   // 开奖后等待截止
@@ -242,6 +244,8 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     self.dataReadySince = nil;
     self.participateSince = nil;
     self.codeJoinTriggered = NO;
+    self.commentPending = NO;
+    self.panelDelayUntil = nil;
     self.clearedWakeDone = NO;
     [FudaiScan resetJoinClicked];        // 新房间清掉上一房的 H5 参与点击标记
     [FudaiScan resetLotteryOpenAttempts]; // 清掉上一房的面板直调计数(防 toggle 死循环带进新房)
@@ -280,6 +284,15 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     self.swipeBagRemain = [snap[@"hasModel"] boolValue] ? [snap[@"remain"] integerValue] : -1;
     FuLogKey(@"划走下一间:%@", reason);
     self.stage = FuV2StageSwipe;
+    // 15:02 实测:参与阶段对福袋面板做了一串开/关 toggle,划走时面板若还开着,
+    // 全屏浮层会盖住下一间——看起来像"清屏"(点一下屏幕才恢复,其实是在关浮层)。
+    // 划走前补关一次面板,关了就等 1s 让关闭动画走完再切台。
+    if ([FudaiScan closeLotteryPanelIfOpen]) {
+        __weak typeof(self) weak = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [weak doSwipe]; });
+        return;
+    }
     [self doSwipe];
 }
 
@@ -415,6 +428,8 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
             self.dataReadySince = nil;
             self.participateSince = nil;
             self.codeJoinTriggered = NO;
+            self.commentPending = NO;
+            self.panelDelayUntil = nil;
             self.joinedAt = nil;
             self.drawWaitUntil = nil;
             self.drawReported = NO;
@@ -580,21 +595,30 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         return;
     }
     if (self.actionStep == 3) {
+        // 15:02 实测根因:评论链路(点入口→输入→发送→验证→收起)是异步的,回调没来时
+        // 下一拍 tick 重入,因 sentCode 已设置 fall-through 到 step4,趁输入面板还开着
+        // 就直调 lotteryItemClick 开福袋面板(日志:1/6 直调早于「评论已真实发送」),
+        // 随后收起输入面板的「取消」/后续 toggle 互相打架,参与按钮永远点不中。
+        // commentPending 门禁:回调没来,一步都不往下走。
+        if (self.commentPending) return;
         // 口令必须点在"参与"之前(面板打开后口令文案会消失)
         if ([snap[@"code"] boolValue] && cfg.codeCommentAuto) {
             NSString *code = snap[@"codeText"];
             if (code.length && ![code isEqualToString:self.sentCode]) {
                 self.sentCode = code;
+                self.commentPending = YES;
                 FuLogKey(@"发送口令:%@", code);
                 __weak typeof(self) weak = self;
                 [FudaiScan injectComment:code completion:^(BOOL ok) {
+                    weak.commentPending = NO;
                     if (ok) {
-                        // 口令任务完成 → 不再等下一拍(0.24s),立即直触参与,抢时间窗。
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            weak.codeJoinTriggered = YES;
-                            weak.actionStep = 4;
-                            [weak stepParticipate];
-                        });
+                        // 评论发送成功:step4 每拍先查 userHasOrdered(口令评论发出即参与,
+                        // 数据模型异步刷成 1),确认前面板打开动作由 panelDelayUntil 延迟 1.5s,
+                        // 等输入面板收起完再开福袋面板,避免两个面板互相误关。
+                        weak.codeJoinTriggered = YES;
+                        weak.actionStep = 4;
+                        weak.participateSince = [NSDate date];
+                        weak.panelDelayUntil = [[NSDate date] dateByAddingTimeInterval:1.5];
                     } else {
                         FuLog(@"评论发送未确认(可能输入框未就绪),下拍重试参与");
                     }
@@ -607,9 +631,18 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         return;
     }
     if (self.actionStep == 4) {
+        // 数据模型确认短路:口令评论发出/面板点中参与后 userHasOrdered 异步刷成 1,
+        // 一旦读到 1 就是「已参与」,立即进开奖等待,不再 toggle 面板空转
+        // (15:02 实测:6 次 toggle 全打空,而 ordered 早已=1 却没人看)。
+        if ([snap[@"ordered"] integerValue] == 1) {
+            FuLogKey(@"参与福袋(第 %ld 轮)已确认(userHasOrdered=1)%@", (long)self.bagRound,
+                     self.codeJoinTriggered ? @"(口令评论后异步刷新)" : @"");
+            [self confirmJoined];
+            return;
+        }
         // 参与超时熔断(14:13 死循环兜底):面板反复 toggle、JS 一直 nf 时,
         // 最多给 20s,超时就划走换房,不在一个福袋上无限空转。
-        // lastActionAt 在每次尝试末尾刷新,这里只在首次进入时记起点。
+        // participateSince 在口令发送回调时已记起点;无口令路径首次进入时记。
         if (!self.participateSince) self.participateSince = [NSDate date];
         NSTimeInterval spent = [[NSDate date] timeIntervalSinceDate:self.participateSince];
         if (spent > 20.0) {
@@ -617,21 +650,29 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
             [self swipeAway:@"参与超时(面板/按钮长时间点不中)"];
             return;
         }
-        [FudaiScan v2OpenLotteryPanel];
+        // 等评论输入面板收起后再开福袋面板:面板 toggle 与「取消」收起互相误关
+        BOOL panelAllowed = !self.panelDelayUntil ||
+                            [[NSDate date] timeIntervalSinceDate:self.panelDelayUntil] >= 0;
+        if (panelAllowed) [FudaiScan v2OpenLotteryPanel];
         if ([FudaiScan v2JoinLottery]) {
-            FuLogKey(@"参与福袋(第 %ld 轮)%@", (long)self.bagRound,
-                     self.codeJoinTriggered ? @"(口令完成后直触)" : @"");
-            self.roundJoined = YES;
-            self.roundHandled = YES;
-            self.joinedAt = [NSDate date];   // 参与成功后短时间内不认「新福袋」(数据模型 ordered 滞后)
-            [cfg bumpJoin];
-            self.joinedInRoom += 1;
-            [self beginDrawWait];
+            [self confirmJoined];
         } else {
             [self logOnce:@"参与按钮未命中,继续快速通道重试"];
         }
         self.lastActionAt = [NSDate date];
     }
+}
+
+// 参与成功统一收口:打标、计数、进开奖等待
+- (void)confirmJoined {
+    FuLogKey(@"参与福袋(第 %ld 轮)%@", (long)self.bagRound,
+             self.codeJoinTriggered ? @"(口令完成后直触)" : @"");
+    self.roundJoined = YES;
+    self.roundHandled = YES;
+    self.joinedAt = [NSDate date];   // 参与成功后短时间内不认「新福袋」(数据模型 ordered 滞后)
+    [[FudaiConfig shared] bumpJoin];
+    self.joinedInRoom += 1;
+    [self beginDrawWait];
 }
 
 #pragma mark - 开奖监控(需求 8)
@@ -731,6 +772,8 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
             self.actionStep = 0;
             self.sentCode = nil;
             self.codeJoinTriggered = NO;
+            self.commentPending = NO;
+            self.panelDelayUntil = nil;
             self.dataReadySince = nil;
             self.stage = FuV2StageAnalyze;
             return YES;

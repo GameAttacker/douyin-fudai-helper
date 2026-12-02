@@ -77,6 +77,10 @@ extern BOOL FuIsOwnChrome(UIView *view);
 /// 清零 lotteryItemClick 本轮直调次数(进房/新一轮调用,防 toggle 死循环)
 + (void)resetLotteryOpenAttempts;
 
+/// 划走前收尾:面板在开(或直调次数为奇数)时补一次 lotteryItemClick 收起福袋面板,
+/// 防全屏浮层盖住下一间(看起来像"清屏")。真的发了补关返回 YES,否则 NO。
++ (BOOL)closeLotteryPanelIfOpen;
+
 /// 参与状态直读:fragment.store.currentLottery.userHasOrdered(YES=已参与,nil=未知)
 + (NSNumber *)lotteryUserHasOrdered;
 

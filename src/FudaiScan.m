@@ -578,7 +578,16 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
     while (queue.count && guard++ < 4000) {
         UIView *v = queue.firstObject;
         [queue removeObjectAtIndex:0];
-        if ([v isKindOfClass:[WKWebView class]]) [out addObject:(WKWebView *)v];
+        if ([v isKindOfClass:[WKWebView class]]) {
+            WKWebView *wv = (WKWebView *)v;
+            // 15:02 实测:抖音直播间常驻一个隐藏 JSB WebView,参与阶段窗口里
+            // 根本没有面板 WebView,JS 全打进桥接壳里空跑(body 恒无「福袋」→ 'nf')。
+            // 过滤不可见/过小的 WebView,别让桥接壳挡住真面板的命中。
+            if (!wv.hidden && wv.alpha >= 0.3 &&
+                wv.bounds.size.width >= 100 && wv.bounds.size.height >= 100) {
+                [out addObject:wv];
+            }
+        }
         [queue addObjectsFromArray:v.subviews];
     }
     return out;
@@ -1597,6 +1606,18 @@ static BOOL sCommentBusy = NO;
             if ([v isDescendantOfView:panel]) { inPanel = YES; break; }
         }
         if (!inPanel) continue;   // 面板外的「收起」(弹幕收起等)绝不碰
+        // 双保险:候选中心点必须真的落在面板容器 frame 内。容器链若因层级意外放宽,
+        // 这里能拦住面板外的弹幕「收起」(误点后收起态会带进下一间,看起来像"清屏")。
+        CGRect candF = [v convertRect:v.bounds toView:nil];
+        BOOL inPanelFrame = NO;
+        for (UIView *panel in panels) {
+            CGRect pf = [panel convertRect:panel.bounds toView:nil];
+            if (CGRectContainsPoint(pf, CGPointMake(CGRectGetMidX(candF), CGRectGetMidY(candF)))) {
+                inPanelFrame = YES;
+                break;
+            }
+        }
+        if (!inPanelFrame) continue;
         if ([self tap:v]) { closed = YES; break; }
     }
     if (!closed) {
@@ -1826,11 +1847,13 @@ static NSMutableArray *sLotteryFragments = nil;
         }
         return NO;
     }
-    // lotteryItemClick 是【开/关切换】。面板展开有异步延迟(hybrid.view 上屏需要时间),
-    // 若每 0.24s 一拍都直调,会在面板打开后、lotteryPanelShowing 追上前再调一次,
-    // 把刚打开的面板关掉(实测 0.7.21 开→关→开)。加 1.5s 冷却:直调后给 H5 加载留时间。
+    // lotteryItemClick 是【开/关切换】。面板展开是异步的(hybrid.view 上屏 + H5 加载),
+    // 15:02 实测 1.5s 冷却太短:H5 还没加载完就被下一次 toggle 关掉,
+    // JS 探测永远 'nf'、sPanelSeenAt 永不置位 → 每 1.5s 开开关关刷满 6 次,
+    // 参与按钮永远碰不上。冷却放宽到 3s:给面板 H5 一次完整加载机会,
+    // 让 tapJoinButtonViaJS(2s 节流)有机会看到「福袋」特征并置 sPanelSeenAt。
     static NSDate *lastToggleAt = nil;
-    if (lastToggleAt && [now timeIntervalSinceDate:lastToggleAt] < 1.5) return NO;
+    if (lastToggleAt && [now timeIntervalSinceDate:lastToggleAt] < 3.0) return NO;
     // 14:13 实测死循环:lotteryPanelShowing 因 hybrid.view 拿不到恒 NO,
     // 每 1.5s 直调一次(toggle)→面板开了又关,刷 60+ 次仍点不中参与。
     // 本轮最多直调 6 次(约 9s),之后停手,交给引擎超时熔断划走换房。
@@ -1855,6 +1878,27 @@ static NSMutableArray *sLotteryFragments = nil;
 // 进房/新一轮清零 lotteryItemClick 直调计数(配合 6 次上限,防 toggle 死循环)
 + (void)resetLotteryOpenAttempts {
     sLotteryOpenAttempts = 0;
+}
+
+// 划走前收尾:参与阶段对福袋面板做了一串开/关直调,离开时面板若还开着,
+// 全屏浮层会盖住下一间——看起来像"清屏"(点一下屏幕才恢复,其实是在关浮层)。
+// 判定:lotteryPanelShowing 判 YES,或直调次数为奇数(最后一次动作是"打开"),
+// 就再补一次 lotteryItemClick 抵消;偶数且没有面板在开证据则不动(避免反而把
+// 关着 面板点开)。
++ (BOOL)closeLotteryPanelIfOpen {
+    id fragment = [self currentLotteryFragment];
+    SEL sel = NSSelectorFromString(@"lotteryItemClick");
+    if (!fragment || ![fragment respondsToSelector:sel]) return NO;
+    BOOL showEvidence = [self lotteryPanelShowing] || (sLotteryOpenAttempts % 2 == 1);
+    if (!showEvidence) return NO;
+    @try {
+        sLotteryOpenAttempts += 1;
+        ((void (*)(id, SEL))objc_msgSend)(fragment, sel);
+        FuLog(@"划走前收起福袋面板(%@)", [self lotteryPanelShowing] ? @"面板在开,直调补关" : @"直调次数为奇数,补一次抵消");
+        return YES;
+    } @catch (NSException *e) {
+        return NO;
+    }
 }
 
 // 面板展开时的无障碍树 dump(节流 30s):
