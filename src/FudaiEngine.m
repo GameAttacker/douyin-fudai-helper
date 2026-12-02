@@ -63,7 +63,9 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 @property (strong, nonatomic) NSDate *bagGoneSince;
 @property (assign, nonatomic) BOOL roundHandled;       // 本轮已经做过参与/跳过决策
 @property (assign, nonatomic) BOOL roundJoined;        // 本轮确实参与过(开奖监控的前提)
-@property (copy, nonatomic) NSString *roundSignature;  // 条件签名,变了才算新一轮
+@property (copy, nonatomic) NSString *roundSigLid;     // 本轮福袋身份三分量(分量级比对,抗读数抖动)
+@property (copy, nonatomic) NSString *roundSigCond;
+@property (copy, nonatomic) NSString *roundSigCode;
 @property (copy, nonatomic) NSString *sentCode;        // 本轮已发口令
 @property (assign, nonatomic) NSInteger actionStep;    // 参与动作分步推进
 @property (strong, nonatomic) NSDate *lastActionAt;
@@ -77,7 +79,9 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 @property (strong, nonatomic) NSDate *drawWaitUntil;   // 开奖后等待截止(阶段B) / 等开奖安全网(阶段A)
 @property (assign, nonatomic) BOOL awaitingDraw;       // YES=阶段A等开奖(倒计时读官方实时) NO=阶段B开奖后等待
 @property (strong, nonatomic) NSDate *notLiveSince;    // 连续"非直播间"起点(leaveRoom 防抖)
-@property (copy, nonatomic) NSString *lastJoinSig;     // 最近参与福袋的签名(跨房间保留,防误判换房后重复发口令)
+@property (copy, nonatomic) NSString *lastJoinLid;     // 最近参与福袋身份三分量(跨房间保留,防误判换房后重复发口令)
+@property (copy, nonatomic) NSString *lastJoinCond;
+@property (copy, nonatomic) NSString *lastJoinCode;
 @property (strong, nonatomic) NSDate *lastJoinAt;      // 最近参与时刻
 @property (strong, nonatomic) NSDate *joinedAt;        // 本轮参与成功时刻(防参与后立刻误判新福袋)
 @property (assign, nonatomic) BOOL popupDismissed;     // 开奖结果弹窗是否已确认关闭(成功打标记,不再每拍烧线程)
@@ -253,7 +257,9 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     self.bagGoneSince = nil;
     self.roundHandled = NO;
     self.roundJoined = NO;
-    self.roundSignature = nil;
+    self.roundSigLid = nil;
+    self.roundSigCond = nil;
+    self.roundSigCode = nil;
     self.sentCode = nil;
     self.actionStep = 0;
     self.dataReadySince = nil;
@@ -434,12 +440,11 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     if (hasBag) {
         self.bagGoneSince = nil;
         self.bagSeen = YES;
-        NSString *sig = [self bagSignature:snap];
-        if (!self.roundHandled || ![sig isEqualToString:self.roundSignature]) {
+        if (!self.roundHandled || ![self roundIsSameBag:snap]) {
             self.bagRound += 1;
             self.roundHandled = NO;
             self.roundJoined = NO;
-            self.roundSignature = sig;
+            [self storeRoundIdentity:snap];
             self.actionStep = 0;
             self.sentCode = nil;
             self.dataReadySince = nil;
@@ -523,6 +528,21 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     }
     self.dataReadySince = nil;
 
+    // 条件解析未完成的等待(17:05 实测):剩余已读出但 conditionsArray 还没解析完
+    // (未知=1 且口令=0 的半就绪态),直接判条件会被「500s 过滤/未知条件」提前划走,
+    // 用户看到的就是「没等福袋反应过来就切走了」。给足 进房等数据 参数的窗口。
+    if ([snap[@"hasModel"] boolValue] &&
+        [snap[@"unknown"] boolValue] && ![snap[@"code"] boolValue]) {
+        if (!self.dataReadySince) self.dataReadySince = [NSDate date];
+        NSTimeInterval waited = [[NSDate date] timeIntervalSinceDate:self.dataReadySince];
+        if (waited < MAX(cfg.bagDetectDelaySec, 5)) {
+            [self logOnce:@"福袋条件解析中(存在未知条件),等待数据…"];
+            return;
+        }
+        // 超时仍未解析完:按现有快照继续判(保底,不无限等)
+    }
+    self.dataReadySince = nil;
+
     FuLog(@"第 %ld 轮条件:剩余=%@ 口令=%@ 关注=%@ 分享=%@ 粉丝团=%@(等级%@ 需钻%@) 未知=%@",
           (long)self.bagRound, snap[@"remain"], snap[@"code"], snap[@"follow"],
           snap[@"share"], snap[@"fansClub"], snap[@"fansLevel"], snap[@"diamondCost"], snap[@"unknown"]);
@@ -551,10 +571,9 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     // 又发了一遍口令(评论重复刷屏)。记住最近参与的签名,3 分钟内命中同一福袋
     // → 不再发口令,直接等开奖。签名跨房间保留(enterRoom 不清)。
     {
-        NSString *sig = [self bagSignature:snap];
-        if (self.lastJoinSig && self.lastJoinAt &&
-            [sig isEqualToString:self.lastJoinSig] &&
-            [[NSDate date] timeIntervalSinceDate:self.lastJoinAt] < 180.0) {
+        if (self.lastJoinAt &&
+            [[NSDate date] timeIntervalSinceDate:self.lastJoinAt] < 180.0 &&
+            [self snapshotSameAs:snap lid:self.lastJoinLid cond:self.lastJoinCond code:self.lastJoinCode]) {
             FuLog(@"本福袋近期已参与过(签名命中,防口令重复),直接等开奖");
             self.roundHandled = YES;
             self.roundJoined = YES;
@@ -703,7 +722,10 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     self.roundJoined = YES;
     self.roundHandled = YES;
     self.joinedAt = [NSDate date];   // 参与成功后短时间内不认「新福袋」(数据模型 ordered 滞后)
-    self.lastJoinSig = self.roundSignature;   // 跨房间保留:防误判换房后对同一福袋重复发口令
+    NSDictionary *joinSnap = [FudaiScan v2LotterySnapshot];
+    self.lastJoinLid = joinSnap[@"lotteryId"] ?: @"";
+    self.lastJoinCond = joinSnap[@"conditionText"] ?: @"";
+    self.lastJoinCode = joinSnap[@"codeText"] ?: @"";   // 跨房间保留:防误判换房后对同一福袋重复发口令
     self.lastJoinAt = self.joinedAt;
     [[FudaiConfig shared] bumpJoin];
     self.joinedInRoom += 1;
@@ -763,7 +785,9 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
         if (remainNow > 0 && self.lastWaitRemain > 0 && remainNow > self.lastWaitRemain + 30) {
             FuLogKey(@"等开奖:倒计时 %lds → %lds 大幅回跳,判定为第二波福袋",
                      (long)self.lastWaitRemain, (long)remainNow);
-            self.roundSignature = nil;   // 强制 checkDrawWaitNewRound 走「签名变了」分支
+            self.roundSigLid = @"FORCE_NEW";   // 哨兵:强制 roundIsSameBag 返回 NO,走「签名变了」分支
+            self.roundSigCond = @"FORCE_NEW";
+            self.roundSigCode = @"FORCE_NEW";
             self.lastWaitRemain = 0;
             if ([self checkDrawWaitNewRound]) return;
         }
@@ -866,10 +890,9 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     if (self.joinedAt && [[NSDate date] timeIntervalSinceDate:self.joinedAt] < 10.0) return NO;
     NSDictionary *snap = [FudaiScan v2LotterySnapshot];
     if ([snap[@"hasModel"] boolValue] && ![snap[@"drawn"] boolValue]) {
-        // 签名绝不能含 remain(剩余秒数每拍递减)——否则同一福袋下一拍签名必变,
-        // 被误判成「新福袋」→ 切回 Analyze → 紧接着 drawWaitUntil 被清空而划走。
-        NSString *sig = [self bagSignature:snap];
-        BOOL sameBag = [sig isEqualToString:self.roundSignature];
+        // 分量级比对(见 snapshotSameAs 注释):整串签名会被 refresh=1 重建模型时的
+        // 读数抖动误判成「新福袋」,对已参与福袋重复发口令。
+        BOOL sameBag = [self roundIsSameBag:snap];
         // 本轮刚参与、数据模型仍是「已参与且未开奖」→ 就是当前这个福袋在等开奖,
         // 不是新福袋。必须满足「签名变了」且「不是本轮已参与态」才认新轮。
         BOOL thisRoundOrdered = [snap[@"ordered"] integerValue] == 1;
@@ -895,7 +918,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
             self.roundHandled = NO;
             self.roundJoined = NO;
             self.joinedAt = nil;
-            self.roundSignature = sig;
+            [self storeRoundIdentity:snap];
             self.actionStep = 0;
             self.sentCode = nil;
             self.codeJoinTriggered = NO;
@@ -909,14 +932,29 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     return NO;
 }
 
-// 福袋稳定签名:用于识别「是不是同一个福袋」。绝不含 remain/drawn 等每拍变化的字段,
-// 否则倒计时一走签名就变,会被误判成新福袋而错误重启/划走。
-- (NSString *)bagSignature:(NSDictionary *)snap {
-    // 绝不含 ordered:参与后它从 0→1,签名一变就把当前福袋误判成新福袋。
-    // 只用「期号 + 条件文本 + 口令文本」这类真正区分不同福袋的稳定字段。
-    // lotteryId:同房第二波福袋常与第一波口令/条件一模一样,没有期号区分不了。
-    return [NSString stringWithFormat:@"%@|%@|%@",
-            snap[@"lotteryId"] ?: @"", snap[@"conditionText"] ?: @"", snap[@"codeText"] ?: @""];
+// 分量级福袋身份比对。整串签名容易抖动:store.currentLottery 会被
+// real_time_refresh(refresh=1) 整个重建,lotteryId/口令等 KVC 读数时有时无,
+// 17:05 实测参与成功 12s 后 lotteryId 分量抖动 → 签名变了 → 误判「新福袋」→
+// 对已参与福袋重复发口令,H5 按钮已是「已参与」态点不中 → 20s 超时划走。
+// 规则:任一分量两侧都非空且不同 → 不同福袋;空分量跳过;全空视为相同(等数据)。
+- (BOOL)snapshotSameAs:(NSDictionary *)snap lid:(NSString *)lid cond:(NSString *)cond code:(NSString *)code {
+    NSArray *cur   = @[lid  ?: @"", cond  ?: @"", code  ?: @""];
+    NSArray *later = @[snap[@"lotteryId"] ?: @"", snap[@"conditionText"] ?: @"", snap[@"codeText"] ?: @""];
+    for (NSUInteger i = 0; i < 3; i++) {
+        NSString *x = cur[i], *y = later[i];
+        if (x.length && y.length && ![x isEqualToString:y]) return NO;
+    }
+    return YES;
+}
+
+- (BOOL)roundIsSameBag:(NSDictionary *)snap {
+    return [self snapshotSameAs:snap lid:self.roundSigLid cond:self.roundSigCond code:self.roundSigCode];
+}
+
+- (void)storeRoundIdentity:(NSDictionary *)snap {
+    self.roundSigLid = snap[@"lotteryId"] ?: @"";
+    self.roundSigCond = snap[@"conditionText"] ?: @"";
+    self.roundSigCode = snap[@"codeText"] ?: @"";
 }
 
 #pragma mark - 日志与对外文本
