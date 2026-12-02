@@ -136,9 +136,26 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
 }
 
 + (NSString *)v2RoomIdentity {
-    UIScrollView *feed = FuV2FeedScrollView();
+    // 注意:不能用 contentOffset 做指纹——抖音信息流是同一个 UIScrollView,
+    // 上下滑只是 offset 变化,旧实现把滚动误判成「换房间成功」,福袋其实没变。
+    // 改用「VC链 + 可见文本特征(主播名/标题区)」,真换房时文本必然变。
     NSString *vc = [FudaiScan topViewControllerClassChain] ?: @"?";
-    return [NSString stringWithFormat:@"%@|%p|%.0f", vc, feed, feed ? feed.contentOffset.y : -1.0];
+    NSString *text = [FudaiScan joinedTextsLimit:120] ?: @"";
+    // 抓主播名:多个直播间共有「本场点赞/退出直播/直播广场」等噪音,去掉后取前 40 字
+    NSMutableString *feat = [NSMutableString string];
+    NSArray *noise = @[@"本场点赞", @"退出直播", @"直播广场", @"小时榜", @"挑战榜", @"观众，",
+                       @"来了", @"荣誉等级", @"勋章", @"福袋", @"红包", @"钻石",
+                       @"说点什么", @"表情", @"小心心", @"送礼物", @"更多", @"横屏", @"竖屏"];
+    [[text componentsSeparatedByString:@"|"] enumerateObjectsUsingBlock:^(NSString *seg, NSUInteger idx, BOOL *stop) {
+        NSString *s = [seg stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (s.length < 2) return;
+        for (NSString *n in noise) if ([s rangeOfString:n].location != NSNotFound) return;
+        if ([s rangeOfString:@"："].location != NSNotFound || [s rangeOfString:@":"].location != NSNotFound) return;
+        [feat appendFormat:@"%@|", s];
+        if (feat.length > 60) *stop = YES;
+    }];
+    if (!feat.length) [feat appendString:@"no-text"];
+    return [NSString stringWithFormat:@"%@|%@", vc, feat];
 }
 
 + (NSDictionary *)v2LotterySnapshot {
@@ -163,6 +180,13 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
     NSMutableArray *texts = [NSMutableArray array];
     for (id cond in conds ?: @[]) {
         NSString *text = FuV2CondText(cond);
+        // 「手动参与」/type=6 是「点参与按钮」的动作提示,不是需要处理的条件,忽略。
+        // 官方 conditionsArray 里常和真实口令条件并存,误判为 unknown 会导致整轮被划走。
+        NSInteger ctype = -1;
+        @try { id tv = [cond valueForKey:@"type"]; if ([tv respondsToSelector:@selector(integerValue)]) ctype = [tv integerValue]; } @catch (NSException *e) { }
+        BOOL isManual = (ctype == 6) || [text rangeOfString:@"手动参与"].location != NSNotFound ||
+                        [text rangeOfString:@"点击参与"].location != NSNotFound;
+        if (isManual) continue;
         if (text.length) [texts addObject:text];
         NSInteger c = FuV2DiamondCostOf(cond);
         if (c > cost) cost = c;

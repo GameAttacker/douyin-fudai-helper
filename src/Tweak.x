@@ -37,6 +37,13 @@
     [FudaiScan noteLotteryFragment:(id)self];
 }
 
+// 切房间时组件卸载,立即从登记列表移除——否则旧房间的福袋 store 一直在,
+// currentLotteryFragment 会返回旧福袋(剩余时间连续递减、反复划走同一福袋)。
+- (void)componentUnmount {
+    [FudaiScan forgetLotteryFragment:(id)self];
+    %orig;
+}
+
 %end
 
 // 参与 JSB 观察钩子:福袋面板(WebView)里「参与福袋」按钮的 native 落点。

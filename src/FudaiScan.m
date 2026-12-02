@@ -1544,13 +1544,32 @@ static NSMutableArray *sLotteryFragments = nil;
 }
 
 + (id)currentLotteryFragment {
-    // 取第一个还持有 store 的实例
-    for (id f in sLotteryFragments) {
+    // 取第一个「还持有 store 且浮标还在窗口上」的实例。
+    // 必须验证可见性:切房间后旧 Fragment 的 store 还在,只按 store 取会一直返回
+    // 上一个房间的福袋(表现为剩余时间连续递减、反复划走却永远同一个福袋)。
+    UIWindow *win = [self keyWindow];
+    for (id f in sLotteryFragments ?: @[]) {
         @try {
-            if ([f respondsToSelector:@selector(store)] && [f valueForKey:@"store"]) return f;
+            if (![f respondsToSelector:@selector(store)] || ![f valueForKey:@"store"]) continue;
+            UIView *floatView = nil;
+            @try { floatView = [f valueForKey:@"lotteryFloatingView"]; } @catch (NSException *e) { }
+            if ([floatView isKindOfClass:[UIView class]]) {
+                if (floatView.window == win || floatView.superview != nil) return f;
+                continue;   // 有浮标但不在窗口上 = 已离房,跳过
+            }
+            // 没有浮标属性:退而求其次,按 store.currentLottery.remainTime 是否有效判断
+            id lottery = [f valueForKeyPath:@"store.currentLottery"];
+            if (lottery) return f;
         } @catch (NSException *e) { }
     }
     return nil;
+}
+
++ (void)forgetLotteryFragment:(id)fragment {
+    if (!fragment) return;
+    @synchronized (sLotteryFragments ?: [NSNull null]) {
+        [sLotteryFragments removeObjectIdenticalTo:fragment];
+    }
 }
 
 // 方法④:悬浮球按钮本体。比合成触摸点整个 FloatingView 更精准

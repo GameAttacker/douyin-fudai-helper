@@ -142,5 +142,8 @@ extern BOOL FuIsOwnChrome(UIView *view);
 + (void)walkFrom:(UIView *)root block:(void (^)(UIView *view, NSInteger depth, BOOL *stop))block;
 /// 当前福袋的结构化条件数组(数据模型直读)
 + (NSArray *)currentLotteryConditions;
+/// 登记/移除福袋 Fragment 实例(切房时移除,防止旧房间福袋残留)
++ (void)noteLotteryFragment:(id)fragment;
++ (void)forgetLotteryFragment:(id)fragment;
 
 @end

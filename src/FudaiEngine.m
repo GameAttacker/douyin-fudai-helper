@@ -73,6 +73,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 @property (assign, nonatomic) NSInteger swipeRetry;
 @property (strong, nonatomic) NSDate *swipeStartedAt;
 @property (copy, nonatomic) NSString *swipeReason;
+@property (assign, nonatomic) NSInteger swipeBagRemain;  // 切台时福袋剩余秒数,用于识破「假切台」(滚动但福袋没变)
 @property (assign, nonatomic) BOOL diamondHandledInRoom; // 房间内钻石红包已处理(防重复抢)
 
 @property (copy, nonatomic) NSString *lastLogSig;
@@ -259,6 +260,8 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     self.swipeReason = reason;
     self.swipeRetry = 0;
     self.swipeStartedAt = [NSDate date];
+    NSDictionary *snap = [FudaiScan v2LotterySnapshot];
+    self.swipeBagRemain = [snap[@"hasModel"] boolValue] ? [snap[@"remain"] integerValue] : -1;
     FuLogKey(@"划走下一间:%@", reason);
     self.stage = FuV2StageSwipe;
     [self doSwipe];
@@ -275,12 +278,26 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 
 - (void)stepSwipe {
     NSString *now = [FudaiScan v2RoomIdentity];
-    BOOL changed = now.length && self.roomIdentity.length && ![now isEqualToString:self.roomIdentity];
-    if (changed) {
+    BOOL textChanged = now.length && self.roomIdentity.length && ![now isEqualToString:self.roomIdentity];
+    // 关键:文本指纹变了还不够。抖音信息流是同一个 scrollView,滚动时主播名可能在
+    // 「推荐流卡片」之间跳变,但福袋还是同一个(剩余时间连续递减)。必须再验证福袋确实变了。
+    NSDictionary *snap = [FudaiScan v2LotterySnapshot];
+    BOOL bagGone = ![snap[@"hasModel"] boolValue];
+    NSInteger newRemain = bagGone ? -1 : [snap[@"remain"] integerValue];
+    // 真换房:福袋消失,或剩余时间明显回升(新福袋剩余 >> 切台时),而不是接着倒数
+    BOOL bagChanged = bagGone || (self.swipeBagRemain >= 0 && newRemain > self.swipeBagRemain + 5);
+    if (textChanged && bagChanged) {
         [[FudaiConfig shared] bumpRoom];
-        FuLogKey(@"切台成功(房间指纹已变):%@ → %@", self.roomIdentity, now);
+        FuLogKey(@"切台成功(房间已变):%@ → %@ · 福袋%@", self.roomIdentity, now,
+                 bagGone ? @"已消失" : [NSString stringWithFormat:@"剩余 %ld→%lds", (long)self.swipeBagRemain, (long)newRemain]);
         [self enterRoom];
         return;
+    }
+    if (textChanged && !bagChanged) {
+        // 文本变了但福袋没变(旧福袋还在倒数)——这是信息流滚动的假象,继续划,不当成换房
+        FuLog(@"文本变了但福袋仍是同一个(剩余 %lds),判定假切台,继续划", (long)newRemain);
+        self.roomIdentity = now;   // 更新基线,避免下一拍又拿旧文本比
+        // 继续走下面的超时重试逻辑(不 return,让 elapsed 到期后重划)
     }
     // 等一帧让滚动动画落地
     NSTimeInterval elapsed = [[NSDate date] timeIntervalSinceDate:self.swipeStartedAt];
