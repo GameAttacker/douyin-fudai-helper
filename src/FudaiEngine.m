@@ -380,13 +380,18 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     NSTimeInterval grace = cfg.bagDetectDelaySec + cfg.bagWaitSec;
     NSString *joinedText = [FudaiScan joinedTextsLimit:12] ?: @"";
     BOOL looksCleared = joinedText.length == 0;
-    // 清屏唤醒:文本为空且尚未唤醒过,进房过了初始等待就点一次画面中上部唤出 UI。
+    // 清屏唤醒:文本为空且进房过了初始等待,点画面中上部唤出 UI。
     // 不要求「未发现福袋」——清屏时 Fragment 已登记也要先唤醒,让浮标/数据渲染。
-    if (looksCleared && !self.clearedWakeDone && stayed >= cfg.bagDetectDelaySec) {
-        self.clearedWakeDone = YES;
+    // 14:52 实测唤醒可能无效(触摸发给了窗口容器,手势收不到),改为反复尝试:
+    // wakeClearedLiveUI 内部有 6s 节流,文本一直为空就每 6s 再点一次,直到恢复或宽限到期划走。
+    // 只有「首次」唤醒才重置进房计时,防止一直唤醒导致清屏房永不划走。
+    if (looksCleared && stayed >= cfg.bagDetectDelaySec) {
         if ([FudaiScan wakeClearedLiveUI]) {
-            FuLog(@"清屏画面:尝试唤醒后重新计时检测");
-            self.roomEnteredAt = [NSDate date];   // 给唤醒后的 UI 渲染留完整宽限
+            if (!self.clearedWakeDone) {
+                self.clearedWakeDone = YES;
+                self.roomEnteredAt = [NSDate date];   // 给唤醒后的 UI 渲染留完整宽限
+                FuLog(@"清屏画面:尝试唤醒后重新计时检测");
+            }
             return;
         }
     }

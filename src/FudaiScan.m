@@ -691,6 +691,43 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
     sPanelSeenAt = nil;   // 新房间清掉上一房的面板特征缓存,防误判「面板已开」
 }
 
+// 深度命中点按:14:52 实测,清屏状态下 hitTest 返回 UITransitionView(窗口级过渡容器,
+// 因为下层播放器视图被置为不可交互被 hitTest 跳过),触摸直接发给祖先容器——
+// 而「点画面恢复 UI」的手势挂在播放器容器上,手势识别器只收「命中视图及其祖先」的
+// 触摸,发给祖先它根本收不到,唤醒永远无效。
+// 做法:无视 userInteractionEnabled,walk 整棵子树找「frame 包含该点的最深视图」,
+// 把触摸发给最深视图——祖先(挂手势的容器)自然也能收到。
++ (BOOL)tapDeepestViewAtScreenPoint:(CGPoint)screenPoint {
+    UIWindow *win = [self keyWindow];
+    if (!win) return NO;
+    __block UIView *best = nil;
+    __block NSInteger bestDepth = -1;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
+    NSMutableArray *depths = [NSMutableArray arrayWithObject:@0];
+    while (stack.count) {
+        UIView *v = stack.lastObject;
+        NSInteger depth = [depths.lastObject integerValue];
+        [stack removeLastObject];
+        [depths removeLastObject];
+        if (v.hidden || v.alpha < 0.05) continue;
+        CGRect f = [v convertRect:v.bounds toView:win];
+        if (!CGRectContainsPoint(f, screenPoint)) continue;
+        if (f.size.width < 60 || f.size.height < 60) continue;
+        if (depth > bestDepth) { bestDepth = depth; best = v; }
+        if (depth > 40) continue;
+        for (UIView *sub in v.subviews) {
+            [stack addObject:sub];
+            [depths addObject:@(depth + 1)];
+        }
+    }
+    if (!best) return NO;
+    FuLog(@"清屏唤醒:命中最深视图 %@ %@", NSStringFromClass([best class]), NSStringFromCGPoint(screenPoint));
+    // 直接合成触摸,不走 tap:atPoint:——后者会先向上找 UIControl 发 sendActions,
+    // 绕过手势路径;唤醒要的正是挂在播放器容器上的单击手势。
+    CGPoint local = [best convertPoint:screenPoint fromView:win];
+    return FuSynthesizeTap(best, local);
+}
+
 // 清屏画面唤醒:抖音双击/长按会隐藏所有 UI(福袋浮标/评论入口一起消失),
 // 单击视频画面中上部可恢复。只在引擎确认「在直播间、可见文本为空、未发现福袋」
 // 时调用,内部 6s 节流防连点(连点会触发点赞/进度拖动)。避开底部评论栏与顶部主播区。
@@ -702,8 +739,10 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
     UIWindow *win = [self keyWindow];
     if (!win) return NO;
     CGFloat w = CGRectGetWidth(win.bounds), h = CGRectGetHeight(win.bounds);
-    // y=42% 屏高:直播画面中部偏上,既避开顶部主播/关注区,也避开底部输入框/礼物栏
-    BOOL ok = [self tapScreenPoint:CGPointMake(w * 0.5, h * 0.42)];
+    // y=42% 屏高:直播画面中部偏上,既避开顶部主播/关注区,也避开底部输入框/礼物栏。
+    // 用深度命中而非 hitTest:清屏态下层视图不可交互,hitTest 会跳到窗口容器,
+    // 手势挂在下层播放器视图上,发给容器无效(14:52 实测)。
+    BOOL ok = [self tapDeepestViewAtScreenPoint:CGPointMake(w * 0.5, h * 0.42)];
     if (ok) FuLog(@"清屏画面:已单击视频画面唤醒 UI(福袋浮标/评论)");
     return ok;
 }
