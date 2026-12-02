@@ -1583,15 +1583,16 @@ static BOOL sCommentBusy = NO;
 }
 
 // 0.7.19 异步收起评论输入面板:点一次「取消」,0.6s 后复查,仍展开且还有轮次就再点。
-// 14:33 实测重大教训:绝不能全窗口搜「取消/收起」——直播间右下角弹幕「收起」按钮
-// 也在视图树里,被误点后弹幕+右侧整排图标(含福袋浮标)全部收起,看起来像"清屏"
-// (但官方清屏有退出按钮,这个没有),点一下屏幕才恢复。
-// 修复:候选必须是输入框所属面板容器(superview 向上 3 层内)的后代,否则一律不点。
+// 14:33/15:19 实测重大教训:【永远不搜「收起」】——抖音直播间的弹幕「收起」按钮
+// 就在底部交互条容器里(和输入框同一容器层级,面板容器限定排除不掉它),
+// 被误点后弹幕+右侧整排图标(含福袋浮标)全部收起,且收起态跨房间粘滞,
+// 划走后下一间看起来像"清屏"(点一下屏幕才恢复)。评论输入面板的关闭按钮只有
+// 「取消」,搜它一个就够了。
 + (void)dismissCommentComposerRemain:(NSInteger)remain done:(void (^)(void))done {
     NSArray<UIView *> *edits = [self editableViews];
     if (!edits.count) { if (done) done(); return; }
-    // 输入面板容器:editable 控件向上最多 3 层的祖先。「取消/收起」按钮一定和
-    // 输入框在同一个 composer 容器里;弹幕「收起」在别的子树,天然被排除。
+    // 输入面板容器:editable 控件向上最多 3 层的祖先。「取消」按钮一定和
+    // 输入框在同一个 composer 容器里。
     NSMutableArray<UIView *> *panels = [NSMutableArray array];
     for (UIView *edit in edits) {
         UIView *panel = edit.superview;
@@ -1600,14 +1601,15 @@ static BOOL sCommentBusy = NO;
         }
     }
     BOOL closed = NO;
-    for (UIView *v in [self viewsMatching:@[@"取消", @"收起"] limit:6]) {
+    // 只搜「取消」,绝不含「收起」——弹幕收起按钮与输入框同容器,搜了必误点
+    for (UIView *v in [self viewsMatching:@[@"取消"] limit:6]) {
         BOOL inPanel = NO;
         for (UIView *panel in panels) {
             if ([v isDescendantOfView:panel]) { inPanel = YES; break; }
         }
-        if (!inPanel) continue;   // 面板外的「收起」(弹幕收起等)绝不碰
+        if (!inPanel) continue;   // 面板外的「取消」绝不碰
         // 双保险:候选中心点必须真的落在面板容器 frame 内。容器链若因层级意外放宽,
-        // 这里能拦住面板外的弹幕「收起」(误点后收起态会带进下一间,看起来像"清屏")。
+        // 这里能拦住面板外的同名按钮。
         CGRect candF = [v convertRect:v.bounds toView:nil];
         BOOL inPanelFrame = NO;
         for (UIView *panel in panels) {
@@ -1630,8 +1632,8 @@ static BOOL sCommentBusy = NO;
             for (id el in elements) {
                 if (![el respondsToSelector:@selector(accessibilityLabel)]) continue;
                 NSString *label = [el accessibilityLabel] ?: @"";
-                if ([label rangeOfString:@"取消"].location == NSNotFound &&
-                    [label rangeOfString:@"收起"].location == NSNotFound) continue;
+                // 同样只认「取消」,绝不含「收起」
+                if ([label rangeOfString:@"取消"].location == NSNotFound) continue;
                 if (![el respondsToSelector:@selector(accessibilityFrame)]) continue;
                 CGRect frame = [el accessibilityFrame];
                 if (frame.size.width < 8 || frame.size.height < 8) continue;
@@ -1796,81 +1798,84 @@ static NSMutableArray *sLotteryFragments = nil;
     return button;
 }
 
-// 面板显示状态直读:Fragment.lotteryPannelViewShowing(YES=福袋面板已展开)
+// 面板显示状态直读(IDA 40.2.0 逆向实锤):
+// p_openWebViewWithUrl: 经 IESLiveInternalRouter openHybridWithScheme: 打开面板后
+// setHybridLotteryPanel: 把面板控制器记进 Fragment 偏移88 的【weak】ivar;
+// 面板关闭、控制器释放时 weak 引用自动置 nil。
+// → hybrid 非 nil = 面板控制器存活 = 面板大概率在屏,这是本版本最可靠的信号。
+// hybridLotteryPanel 取 view:它是路由产物,不一定是 VC,respondsToSelector 判别。
 + (BOOL)lotteryPanelShowing {
     NSDate *now = [NSDate date];
     id fragment = [self currentLotteryFragment];
     if (!fragment) return NO;
-    @try {
-        // hybridLotteryPanel 是 H5 面板控制器,Fragment 一初始化就创建,但它的 view
-        // 是懒加载的——面板没打开时 hv 还是 nil。旧逻辑 `if (!hv || hv.window) return YES`
-        // 把「拿不到 view」当成已展开,导致 v2OpenLotteryPanel 永远跳过点开面板,
-        // JS 只能在礼物/签到面板的 WebView 里空找「参与福袋」(12:58 实测卡 2 分钟)。
-        // 只有 view 真正挂到 window 才算展开。
-        id hybrid = nil;
-        @try { hybrid = [fragment valueForKey:@"hybridLotteryPanel"]; } @catch (NSException *e) { }
-        if (hybrid) {
-            UIView *hv = nil;
-            @try {
-                if ([hybrid respondsToSelector:@selector(view)]) {
-                    hv = [hybrid performSelector:@selector(view)];
-                }
-            } @catch (NSException *e) { }
-            if (hv && hv.window && !hv.hidden) return YES;   // view 真正上屏才算展开
-            // hybrid 在但 view 没上屏 = 面板尚未展开,返回 NO 让引擎去点开。
-            // 不再用 lotteryPannelViewShowing 兜底:0.7.22 已证实它在展开时不置位,
-            // 而关闭后又常残留 YES,用它兜底只会把「没展开」误判成「已展开」。
-            // 14:33 新增兜底:hybrid 判定实测在该版本不可靠(面板开着也 NO),用
-            // JS 探测结果做 4s 缓存——tapJoinButtonViaJS 每 2s 跑一次,DOM 含
-            // 「福袋」特征就记 sPanelSeenAt。4s 内见过特征 = 面板大概率开着,
-            // 直调侧据此跳过 toggle,不再把面板开了又关。
-            if (sPanelSeenAt && [now timeIntervalSinceDate:sPanelSeenAt] < 4.0) return YES;
-            return NO;
-        }
-    } @catch (NSException *e) { }
+    id hybrid = nil;
+    @try { hybrid = [fragment valueForKey:@"hybridLotteryPanel"]; } @catch (NSException *e) { }
+    if (hybrid) {
+        UIView *hv = nil;
+        @try {
+            if ([hybrid respondsToSelector:@selector(view)]) {
+                hv = [hybrid performSelector:@selector(view)];
+            }
+        } @catch (NSException *e) { }
+        if (hv) return !hv.hidden && hv.window != nil;   // 能取到 view 就以上屏为准
+        return YES;   // 控制器存活但 view 懒加载/非 VC:按在屏处理,避免重复开面板
+    }
+    // hybrid 为 nil 且 JS 近 4s 见过面板特征(H5 已加载)也按在屏处理
+    if (sPanelSeenAt && [now timeIntervalSinceDate:sPanelSeenAt] < 4.0) return YES;
     return NO;
 }
 
-// 方法⑤:直调 Fragment.lotteryItemClick——官方"点福袋"完整入口
-// (逆向:lotteryItemClick → lotteryItemDidClick → p_checkAuthorization... → 打开面板),
-// 比合成触摸猜坐标可靠得多,也不受 Lynx 渲染时序影响。
-// 0.7.22 关键修正:lotteryItemClick 是【开/关切换】——面板已开时再调会把面板关掉
-// (0.7.21 实测:3 次直调 = 开→关→开,面板永远关着,参与按钮永远碰不上)。
-// 直调前必须先读 lotteryPannelViewShowing,已开就跳过。
+// 方法⑤:直调 Fragment.lotteryItemDidClick——IDA 40.2.0 反编译实锤:
+// 老入口 lotteryItemClick(0x21872b7c) 只发埋点 livesdk_anchor_lottery_click,
+// 【不打开任何面板】——之前 6 次直调全是无效空转,面板从未打开过!
+// 真正入口链:lotteryItemDidClick(0x21875a54,无参,非 toggle)
+//   →(status<2)→ p_checkAuthorizationAndShowLotteryPanelWithParams:(0x21873364)
+//   → p_realOpenLotteryPanelWithParams:(0x21873768)
+//   → IESLiveInternalRouter openHybridWithScheme: 打开面板。
+// 直调 lotteryItemDidClick 不含 toggle 逻辑,面板开着也不会被它关掉。
 + (BOOL)invokeFragmentLotteryItemClick {
     NSDate *now = [NSDate date];
     if ([self lotteryPanelShowing]) {
         static NSDate *lastSkipLog = nil;
         if (!lastSkipLog || [now timeIntervalSinceDate:lastSkipLog] > 5.0) {
             lastSkipLog = now;
-            FuLog(@"福袋面板已展开,跳过 lotteryItemClick 直调(防开关切换)");
+            FuLog(@"福袋面板已展开(hybrid 在屏),跳过直调");
         }
         return NO;
     }
-    // lotteryItemClick 是【开/关切换】。面板展开是异步的(hybrid.view 上屏 + H5 加载),
-    // 15:02 实测 1.5s 冷却太短:H5 还没加载完就被下一次 toggle 关掉,
-    // JS 探测永远 'nf'、sPanelSeenAt 永不置位 → 每 1.5s 开开关关刷满 6 次,
-    // 参与按钮永远碰不上。冷却放宽到 3s:给面板 H5 一次完整加载机会,
-    // 让 tapJoinButtonViaJS(2s 节流)有机会看到「福袋」特征并置 sPanelSeenAt。
-    static NSDate *lastToggleAt = nil;
-    if (lastToggleAt && [now timeIntervalSinceDate:lastToggleAt] < 3.0) return NO;
-    // 14:13 实测死循环:lotteryPanelShowing 因 hybrid.view 拿不到恒 NO,
-    // 每 1.5s 直调一次(toggle)→面板开了又关,刷 60+ 次仍点不中参与。
-    // 本轮最多直调 6 次(约 9s),之后停手,交给引擎超时熔断划走换房。
-    // 进房/新一轮由 resetLotteryOpenAttempts 清零。
+    // 面板打开是异步的(hybrid 创建 + H5 加载),3s 冷却防连点重复开面板
+    static NSDate *lastCallAt = nil;
+    if (lastCallAt && [now timeIntervalSinceDate:lastCallAt] < 3.0) return NO;
+    // 防御上限保留:新一轮由 resetLotteryOpenAttempts 清零
     if (sLotteryOpenAttempts >= 6) return NO;
     id fragment = [self currentLotteryFragment];
     if (!fragment) return NO;
-    SEL sel = NSSelectorFromString(@"lotteryItemClick");
-    if (![fragment respondsToSelector:sel]) return NO;
+    SEL sel = NSSelectorFromString(@"lotteryItemDidClick");
+    BOOL selOk = [fragment respondsToSelector:sel];
+    id arg = nil;
+    if (!selOk) {
+        // 兜底:走鉴权直达链(内部处理授权引导后 p_realOpenLotteryPanelWithParams:)
+        sel = NSSelectorFromString(@"p_checkAuthorizationAndShowLotteryPanelWithParams:");
+        selOk = [fragment respondsToSelector:sel];
+        arg = nil;
+    }
+    if (!selOk) {
+        FuLog(@"直调失败:Fragment 既无 lotteryItemDidClick 也无 p_checkAuthorization...");
+        sLotteryOpenAttempts = 6;   // 不再重试
+        return NO;
+    }
     @try {
-        lastToggleAt = now;
+        lastCallAt = now;
         sLotteryOpenAttempts += 1;
-        ((void (*)(id, SEL))objc_msgSend)(fragment, sel);
-        FuLog(@"已直调 Fragment.lotteryItemClick 打开福袋面板(%ld/6)", (long)sLotteryOpenAttempts);
+        if (arg || sel == NSSelectorFromString(@"p_checkAuthorizationAndShowLotteryPanelWithParams:")) {
+            ((void (*)(id, SEL, id))objc_msgSend)(fragment, sel, arg);
+        } else {
+            ((void (*)(id, SEL))objc_msgSend)(fragment, sel);
+        }
+        FuLog(@"已直调 Fragment.lotteryItemDidClick 打开福袋面板(%ld/6)", (long)sLotteryOpenAttempts);
         return YES;
     } @catch (NSException *e) {
-        FuLog(@"lotteryItemClick 直调失败:%@", e.name);
+        FuLog(@"lotteryItemDidClick 直调失败:%@", e.name);
         return NO;
     }
 }
@@ -1880,25 +1885,30 @@ static NSMutableArray *sLotteryFragments = nil;
     sLotteryOpenAttempts = 0;
 }
 
-// 划走前收尾:参与阶段对福袋面板做了一串开/关直调,离开时面板若还开着,
-// 全屏浮层会盖住下一间——看起来像"清屏"(点一下屏幕才恢复,其实是在关浮层)。
-// 判定:lotteryPanelShowing 判 YES,或直调次数为奇数(最后一次动作是"打开"),
-// 就再补一次 lotteryItemClick 抵消;偶数且没有面板在开证据则不动(避免反而把
-// 关着 面板点开)。
+// 划走前收尾:若福袋面板还开着(hybridLotteryPanel weak ivar 存活且 view 在屏),
+// 全屏浮层会盖住下一间——看起来像"清屏"。在面板子树内找「关闭/收起」按钮点掉,
+// 绝不碰面板外视图(找不到就不动,面板归属房间容器,切台后通常随房间关闭)。
 + (BOOL)closeLotteryPanelIfOpen {
     id fragment = [self currentLotteryFragment];
-    SEL sel = NSSelectorFromString(@"lotteryItemClick");
-    if (!fragment || ![fragment respondsToSelector:sel]) return NO;
-    BOOL showEvidence = [self lotteryPanelShowing] || (sLotteryOpenAttempts % 2 == 1);
-    if (!showEvidence) return NO;
+    if (!fragment) return NO;
+    id hybrid = nil;
+    @try { hybrid = [fragment valueForKey:@"hybridLotteryPanel"]; } @catch (NSException *e) { }
+    if (!hybrid) return NO;
+    UIView *hv = nil;
     @try {
-        sLotteryOpenAttempts += 1;
-        ((void (*)(id, SEL))objc_msgSend)(fragment, sel);
-        FuLog(@"划走前收起福袋面板(%@)", [self lotteryPanelShowing] ? @"面板在开,直调补关" : @"直调次数为奇数,补一次抵消");
-        return YES;
-    } @catch (NSException *e) {
-        return NO;
+        if ([hybrid respondsToSelector:@selector(view)]) {
+            hv = [hybrid performSelector:@selector(view)];
+        }
+    } @catch (NSException *e) { }
+    if (!hv || !hv.window || hv.hidden) return NO;
+    for (UIView *v in [self viewsMatching:@[@"关闭", @"收起", @"取消"] limit:8]) {
+        if ([v isDescendantOfView:hv] && [self tap:v]) {
+            FuLog(@"划走前已关闭福袋面板(面板子树内点「关闭」)");
+            return YES;
+        }
     }
+    FuLog(@"划走前:福袋面板在屏但没找到关闭按钮,交由切台收尾");
+    return NO;
 }
 
 // 面板展开时的无障碍树 dump(节流 30s):

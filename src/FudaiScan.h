@@ -71,14 +71,16 @@ extern BOOL FuIsOwnChrome(UIView *view);
 /// 方法④:KVC 直取 IESLiveLotteryFloatingView.lotteryButton(悬浮球按钮本体,真实 UIView)
 + (UIView *)lotteryFloatingButton;
 
-/// 方法⑤:直调已登记 Fragment 的 lotteryItemClick(官方"点福袋"入口,含埋点+打开面板)
+/// 方法⑤:直调 Fragment.lotteryItemDidClick(IDA 实锤的真实开面板入口;
+/// 老入口 lotteryItemClick 只发埋点不开面板),内部带 3s 冷却与面板在开判定
 + (BOOL)invokeFragmentLotteryItemClick;
 
 /// 清零 lotteryItemClick 本轮直调次数(进房/新一轮调用,防 toggle 死循环)
 + (void)resetLotteryOpenAttempts;
 
-/// 划走前收尾:面板在开(或直调次数为奇数)时补一次 lotteryItemClick 收起福袋面板,
-/// 防全屏浮层盖住下一间(看起来像"清屏")。真的发了补关返回 YES,否则 NO。
+/// 划走前收尾:福袋面板在屏(hybridLotteryPanel 存活且 view 上窗)时,
+/// 在面板子树内找「关闭/收起」按钮点掉,防全屏浮层盖住下一间(看起来像"清屏")。
+/// 真的发了关闭动作返回 YES,否则 NO。
 + (BOOL)closeLotteryPanelIfOpen;
 
 /// 参与状态直读:fragment.store.currentLottery.userHasOrdered(YES=已参与,nil=未知)
