@@ -1,0 +1,282 @@
+//
+//  FudaiScan+V2.m
+//  结构化条件解析 / 房间指纹 / 秒抢动作
+//
+//  设计原则:只读数据模型 + 点 UI,绝不阻塞主线程;任何一步失败返回 NO,由引擎继续巡逻。
+//
+
+#import "FudaiConfig.h"
+#import "FudaiScan.h"
+#import "FudaiScan+V2.h"
+#import <objc/message.h>
+
+static NSArray *FuV2JoinKeys(void) {
+    return @[@"参与福袋", @"立即参与", @"我要参与", @"去参与", @"立即参加", @"抢福袋",
+             @"参与抽奖", @"马上参与", @"一键参与", @"参与领奖", @"点击参与",
+             @"立即抢", @"马上抢", @"一键抢"];
+}
+
+static NSArray *FuV2DiamondKeys(void) {
+    return @[@"钻石红包", @"钻石福袋", @"免费钻石", @"领钻石", @"钻石宝箱"];
+}
+
+/// 主信息流容器(V2 自持一份,避免依赖 FudaiScan 私有实现)
+static UIScrollView *FuV2FeedScrollView(void) {
+    UIWindow *win = [FudaiScan keyWindow];
+    if (!win) return nil;
+    __block UIScrollView *best = nil;
+    __block CGFloat bestArea = 0;
+    [FudaiScan walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+        if (![view isKindOfClass:[UIScrollView class]]) return;
+        UIScrollView *sv = (UIScrollView *)view;
+        CGSize s = sv.bounds.size;
+        if (s.width < 200 || s.height < 200) return;
+        if (sv.contentSize.height <= s.height * 1.2) return;
+        if (sv.contentSize.width > s.width * 1.05) return;
+        CGFloat area = s.width * s.height;
+        if (area > bestArea) { bestArea = area; best = sv; }
+    }];
+    return best;
+}
+
+/// 条件文本:官方 description_p / content,兼容少量候选键
+static NSString *FuV2CondText(id cond) {
+    if (![cond isKindOfClass:[NSObject class]]) return @"";
+    NSString *text = @"";
+    for (NSString *key in @[@"description_p", @"description", @"content", @"title", @"desc"]) {
+        @try {
+            id v = [cond valueForKey:key];
+            if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > text.length) {
+                text = (NSString *)v;
+            }
+        } @catch (NSException *e) { }
+    }
+    return text;
+}
+
+static NSInteger FuV2DiamondCostOf(id cond) {
+    if (![cond isKindOfClass:[NSObject class]]) return 0;
+    NSInteger cost = 0;
+    for (NSString *key in @[@"needDiamondCount", @"diamondCount", @"needDiamond",
+                            @"costDiamond", @"diamond", @"price"]) {
+        @try {
+            id v = [cond valueForKey:key];
+            if ([v respondsToSelector:@selector(integerValue)]) {
+                NSInteger n = [v integerValue];
+                if (n > cost && n < 100000) cost = n;
+            }
+        } @catch (NSException *e) { }
+    }
+    return cost;
+}
+
+/// 从可见文本里找「N钻石/N钻」——钻石红包付费判断用
+static NSInteger FuV2VisibleDiamondCost(void) {
+    NSString *joined = [FudaiScan joinedTextsLimit:60] ?: @"";
+    NSRegularExpression *re = [NSRegularExpression
+        regularExpressionWithPattern:@"([0-9]{1,5})\\s*(?:钻石|钻)"
+        options:0 error:nil];
+    NSInteger maxCost = 0;
+    NSArray *matches = [re matchesInString:joined options:0 range:NSMakeRange(0, joined.length)];
+    for (NSTextCheckingResult *m in matches) {
+        if ([m numberOfRanges] < 2) continue;
+        NSInteger n = [[joined substringWithRange:[m rangeAtIndex:1]] integerValue];
+        if (n > maxCost) maxCost = n;
+    }
+    return maxCost;
+}
+
+@implementation FudaiScan (V2)
+
+// 红包原生元素(弱引用,最多 3 个,进新房会换实例)
+static NSHashTable *sRedpackElements = nil;
++ (void)noteRedPacketElement:(id)element {
+    if (!element) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sRedpackElements = [NSHashTable weakObjectsHashTable]; });
+    @synchronized (sRedpackElements) {
+        [sRedpackElements addObject:element];
+    }
+}
+
+/// 安全调用返回 NSInteger 的私有方法(找不到返回 -1,不抛异常)
+static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
+    if (!obj || ![obj respondsToSelector:sel]) return -1;
+    return ((NSInteger (*)(id, SEL, id))objc_msgSend)(obj, sel, arg);
+}
+
++ (NSDictionary *)v2RedpackNativeSnapshot {
+    id element = nil;
+    @synchronized (sRedpackElements ?: [NSNull null]) {
+        for (id e in sRedpackElements) {
+            @try {
+                UIView *btn = [e valueForKey:@"redPacketButton"];
+                if ([btn isKindOfClass:[UIView class]] && !btn.hidden && btn.window) {
+                    element = e; break;
+                }
+            } @catch (NSException *ex) { }
+        }
+    }
+    if (!element) return @{@"hasElement": @NO, @"status": @(-1), @"subType": @(-1), @"buttonText": @""};
+
+    NSInteger status = -1, subType = -1;
+    NSString *buttonText = @"";
+    @try {
+        id mgr = [element valueForKey:@"socialRedPacketManager"];
+        id model = [element valueForKey:@"model"];
+        if (mgr && model) {
+            status = FuV2IntCall1(mgr, @selector(redPacketStatusOnAweme:), model);
+            subType = FuV2IntCall1(mgr, @selector(redPacketSubTypeWithAweme:), model);
+        }
+        UIView *btn = [element valueForKey:@"redPacketButton"];
+        if ([btn isKindOfClass:[UIButton class]]) buttonText = [(UIButton *)btn currentTitle] ?: @"";
+    } @catch (NSException *e) { }
+    return @{@"hasElement": @YES, @"status": @(status), @"subType": @(subType),
+             @"buttonText": buttonText};
+}
+
++ (NSString *)v2RoomIdentity {
+    UIScrollView *feed = FuV2FeedScrollView();
+    NSString *vc = [FudaiScan topViewControllerClassChain] ?: @"?";
+    return [NSString stringWithFormat:@"%@|%p|%.0f", vc, feed, feed ? feed.contentOffset.y : -1.0];
+}
+
++ (NSDictionary *)v2LotterySnapshot {
+    NSMutableDictionary *snap = [NSMutableDictionary dictionary];
+    id frag = [FudaiScan currentLotteryFragment];
+    BOOL hasModel = frag != nil;
+    snap[@"hasModel"] = @(hasModel);
+
+    NSNumber *remain = hasModel ? [FudaiScan lotteryRemainSeconds] : nil;
+    snap[@"remain"] = remain ?: @(-1);
+    snap[@"drawn"] = @(hasModel && [FudaiScan lotteryHasDrawn]);
+    NSNumber *ordered = hasModel ? [FudaiScan lotteryUserHasOrdered] : nil;
+    snap[@"ordered"] = ordered ?: @(-1);
+
+    NSString *codeText = hasModel ? [FudaiScan extractCodeFromLotteryModel] : nil;
+    if (!codeText.length) codeText = [FudaiScan extractCodeQuiet:YES];
+    snap[@"codeText"] = codeText ?: @"";
+
+    NSArray *conds = hasModel ? [FudaiScan currentLotteryConditions] : nil;
+    BOOL code = NO, follow = NO, share = NO, fans = NO, unknown = NO;
+    NSInteger cost = 0, level = 0;
+    NSMutableArray *texts = [NSMutableArray array];
+    for (id cond in conds ?: @[]) {
+        NSString *text = FuV2CondText(cond);
+        if (text.length) [texts addObject:text];
+        NSInteger c = FuV2DiamondCostOf(cond);
+        if (c > cost) cost = c;
+        @try {
+            id lv = [cond valueForKey:@"fansClubLevel"];
+            if ([lv respondsToSelector:@selector(integerValue)] && [lv integerValue] > level) {
+                level = [lv integerValue];
+            }
+        } @catch (NSException *e) { }
+        if ([text rangeOfString:@"关注"].location != NSNotFound) follow = YES;
+        else if ([text rangeOfString:@"粉丝团"].location != NSNotFound) fans = YES;
+        else if ([text rangeOfString:@"分享"].location != NSNotFound) share = YES;
+        else if ([text rangeOfString:@"口令"].location != NSNotFound ||
+                 [text rangeOfString:@"评论"].location != NSNotFound ||
+                 [text rangeOfString:@"发送"].location != NSNotFound) code = YES;
+        else unknown = YES;
+    }
+    // 口令常见形态:模型口令字段就绪 + 只有一条未识别条件,按口令处理
+    if (codeText.length && conds.count == 1 && !follow && !share && !fans) code = YES;
+    if (codeText.length && !code && !unknown && !follow && !share && !fans) code = YES;
+
+    snap[@"code"] = @(code);
+    snap[@"follow"] = @(follow);
+    snap[@"share"] = @(share);
+    snap[@"fansClub"] = @(fans);
+    snap[@"fansLevel"] = @(level);
+    snap[@"diamondCost"] = @(cost);
+    snap[@"unknown"] = @(unknown);
+    snap[@"conditionText"] = [texts componentsJoinedByString:@";"];
+    return snap;
+}
+
++ (NSDictionary *)v2DiamondRedpackSnapshot {
+    NSString *joined = [FudaiScan joinedTextsLimit:60] ?: @"";
+    NSDictionary *native = [self v2RedpackNativeSnapshot];
+    // 原生状态优先:2=未开(可抢) 3=已开 4=耗尽 5=过期
+    NSInteger nstatus = [native[@"status"] integerValue];
+    BOOL nativeAlive = [native[@"hasElement"] boolValue] && nstatus == 2;
+    BOOL nativeDead = [native[@"hasElement"] boolValue] && (nstatus == 3 || nstatus == 4 || nstatus == 5);
+
+    BOOL hasItem = nativeAlive;
+    if (![native[@"hasElement"] boolValue]) {
+        for (NSString *key in FuV2DiamondKeys()) {
+            if ([joined rangeOfString:key].location != NSNotFound) { hasItem = YES; break; }
+        }
+    }
+    NSInteger cost = hasItem ? FuV2VisibleDiamondCost() : 0;
+    // 原生已开/耗尽/过期 → 明确无待抢红包(即使文本快照还残留旧文案)
+    if (nativeDead) { hasItem = NO; cost = 0; }
+    BOOL free = hasItem && (cost == 0 || [joined rangeOfString:@"免费"].location != NSNotFound);
+    return @{@"hasItem": @(hasItem), @"cost": @(cost), @"free": @(free),
+             @"nativeStatus": @(nstatus), @"nativeText": native[@"buttonText"] ?: @""};
+}
+
++ (BOOL)v2OpenLotteryPanel {
+    if ([FudaiScan lotteryPanelShowing]) return YES;
+    if ([FudaiScan invokeFragmentLotteryItemClick]) return YES;
+    UIView *ball = [FudaiScan lotteryFloatingButton];
+    if (ball && [FudaiScan tap:ball]) return YES;
+    return [FudaiScan tapFirstMatching:@[@"福袋", @"抢福袋", @"福袋入口"]];
+}
+
++ (BOOL)v2JoinLottery {
+    BOOL ok = [FudaiScan tapJoinButtonViaJS:FuV2JoinKeys()];
+    if (!ok) ok = [FudaiScan tapJoinButtonAtPanelBottom];
+    if (!ok) ok = [FudaiScan tapJoinButtonMatching:FuV2JoinKeys() minYRatio:0.35];
+    return ok;
+}
+
++ (BOOL)v2FollowAnchor {
+    return [FudaiScan tapFollowButtonForLottery];
+}
+
++ (BOOL)v2ShareRoom {
+    // 只点开分享入口:真正"分享给谁"涉及外部 App 授权,默认开关关闭,
+    // 由用户明确打开后再走到这里,分享面板的第一选择仍需人工确认。
+    return [FudaiScan tapFirstMatching:@[@"分享直播间", @"分享", @"分享给好友"]];
+}
+
++ (BOOL)v2JoinFansClub {
+    BOOL ok = [FudaiScan tapFirstMatching:@[@"加入粉丝团", @"加入粉丝", @"开通粉丝团"]];
+    if (ok) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [FudaiScan tapFirstMatching:@[@"确认加入", @"立即加入", @"确认开通", @"确认"]];
+        });
+    }
+    return ok;
+}
+
+/// 原生红包按钮(已 hook 登记的元素里找还在窗口上的)
++ (UIView *)v2RedpackNativeButton {
+    @synchronized (sRedpackElements ?: [NSNull null]) {
+        for (id e in sRedpackElements) {
+            @try {
+                UIView *btn = [e valueForKey:@"redPacketButton"];
+                if ([btn isKindOfClass:[UIView class]] && !btn.hidden && btn.window) return btn;
+            } @catch (NSException *ex) { }
+        }
+    }
+    return nil;
+}
+
++ (BOOL)v2GrabDiamondRedpack {
+    // ① 原生按钮:点击直达 AFDPineappleRedPacketManager openRedPacketPageOnAweme:
+    UIView *nativeBtn = [self v2RedpackNativeButton];
+    if (nativeBtn && [FudaiScan tap:nativeBtn]) return YES;
+    // ② 文本入口
+    BOOL opened = [FudaiScan tapFirstMatching:@[@"钻石红包", @"钻石福袋", @"领钻石",
+                                                 @"免费钻石", @"拆红包", @"抢红包"]];
+    // ③ H5 面板兜底
+    BOOL joined = [FudaiScan tapJoinButtonViaJS:@[@"领取", @"立即领取", @"免费领",
+                                                   @"抢红包", @"打开红包", @"参与"]];
+    return opened || joined;
+}
+
+@end

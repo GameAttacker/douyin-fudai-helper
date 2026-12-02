@@ -1,0 +1,606 @@
+//
+//  FudaiEngine.m
+//  V2 状态机引擎
+//
+//  需求映射:
+//   1/12 非直播间 → Idle,只跑 3s 心跳(看 looksLikeLiveRoom),不做任何视图扫描/注入
+//   2    进房 → RoomScan,重置全部房间状态
+//   3    无福袋 → 直接划走 + 房间指纹校验,失败重试
+//   4    有福袋 → 时间参数(maxDrawWaitSec)过滤 + 结构化条件解析
+//   5    口令 → 直发评论 + H5 参与
+//   6    关注/分享/粉丝团 → 各自开关;粉丝团钻石花费受 allowDiamondSpend/maxDiamondCost 双重控制
+//   7    条件不满足 → 立即划走 + 校验
+//   8    开奖 → H5 点「知道了」关弹窗 → drawWaitSec 等待新福袋,超时划走
+//   9    所有动作有开关,所有等待有参数,日志沿用 FuLog/FuLogKey/FuSetQuietLog
+//   10   钻石红包 → 免费才抢;付费需开关+上限都允许
+//   11   秒抢 → 240ms 快速通道,免费钻石红包/福袋优先
+//
+
+#import "FudaiEngine.h"
+#import "FudaiProbe.h"
+#import "FudaiScan.h"
+#import "FudaiScan+V2.h"
+#import "FudaiUI.h"
+#import <stdlib.h>
+
+typedef NS_ENUM(NSInteger, FuV2Stage) {
+    FuV2StageIdle = 0,          // 非直播间(静默)
+    FuV2StageRoomScan,          // 房间内:找福袋/钻石红包
+    FuV2StageAnalyze,           // 条件解析中(等待数据就绪)
+    FuV2StageParticipate,       // 执行参与动作
+    FuV2StageDrawWait,          // 开奖后等待新福袋
+    FuV2StageSwipe,             // 划走 + 校验
+};
+
+static NSString *FuV2StageName(FuV2Stage stage) {
+    switch (stage) {
+        case FuV2StageIdle:        return @"静默监控";
+        case FuV2StageRoomScan:    return @"扫描房间";
+        case FuV2StageAnalyze:     return @"解析条件";
+        case FuV2StageParticipate: return @"参与中";
+        case FuV2StageDrawWait:    return @"开奖等待";
+        case FuV2StageSwipe:       return @"划走校验";
+    }
+    return @"?";
+}
+
+static NSArray *FuV2BagKeys(void) { return @[@"福袋", @"金福袋", @"超级福袋"]; }
+static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @"已中奖", @"中奖啦", @"恭喜你抽中"]; }
+
+@interface FudaiEngine ()
+@property (assign, nonatomic) BOOL running;
+@property (assign, nonatomic) FuV2Stage stage;
+@property (strong, nonatomic) NSTimer *heartbeat;
+@property (assign, nonatomic) BOOL ticking;            // 防重入
+@property (assign, nonatomic) NSInteger tickCount;
+
+@property (copy, nonatomic) NSString *roomIdentity;    // 进房指纹
+@property (strong, nonatomic) NSDate *roomEnteredAt;
+@property (assign, nonatomic) NSInteger bagRound;
+@property (assign, nonatomic) BOOL bagSeen;
+@property (strong, nonatomic) NSDate *bagGoneSince;
+@property (assign, nonatomic) BOOL roundHandled;       // 本轮已经做过参与/跳过决策
+@property (assign, nonatomic) BOOL roundJoined;        // 本轮确实参与过(开奖监控的前提)
+@property (copy, nonatomic) NSString *roundSignature;  // 条件签名,变了才算新一轮
+@property (copy, nonatomic) NSString *sentCode;        // 本轮已发口令
+@property (assign, nonatomic) NSInteger actionStep;    // 参与动作分步推进
+@property (strong, nonatomic) NSDate *lastActionAt;
+
+@property (strong, nonatomic) NSDate *drawWaitUntil;   // 开奖后等待截止
+@property (assign, nonatomic) BOOL drawReported;
+@property (assign, nonatomic) BOOL wonThisRoom;
+
+@property (assign, nonatomic) NSInteger swipeRetry;
+@property (strong, nonatomic) NSDate *swipeStartedAt;
+@property (copy, nonatomic) NSString *swipeReason;
+@property (assign, nonatomic) BOOL diamondHandledInRoom; // 房间内钻石红包已处理(防重复抢)
+
+@property (copy, nonatomic) NSString *lastLogSig;
+@property (copy, nonatomic) NSString *roomClassChain;
+@property (assign, nonatomic) NSInteger joinedInRoom;
+@end
+
+@implementation FudaiEngine
+
++ (instancetype)shared {
+    static FudaiEngine *e;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ e = [[FudaiEngine alloc] init]; });
+    return e;
+}
+
+#pragma mark - 生命周期
+
+- (void)start {
+    if (self.running) return;
+    self.running = YES;
+    self.stage = FuV2StageIdle;
+    FudaiConfig *cfg = [FudaiConfig shared];
+    [cfg reload];
+    [cfg refreshDayIfNeeded];
+    FuSetQuietLog(cfg.quietLog);
+    [FudaiScan setDanmakuInferAllowed:cfg.danmakuInfer];
+    [[FudaiProbe shared] runAsync];
+
+    // 静默监控 3s 一拍;进直播间后由 reschedule 切到 0.5s / 0.24s
+    [self reschedule:3.0];
+    FuLog(@"V2 引擎启动(状态机版) · 当前:%@", FuV2StageName(self.stage));
+    FuLog(@"开关:关注=%d 分享=%d 粉丝团=%d 花钻=%d(上限%ld) 钻石红包=%d 秒抢=%d 静默=%d",
+          cfg.autoFollow, cfg.autoShare, cfg.autoJoinFansClub, cfg.allowDiamondSpend,
+          (long)cfg.maxDiamondCost, cfg.diamondRedpackAuto, cfg.instantGrab, cfg.quietLog);
+    [self fireStateChange];
+}
+
+- (NSString *)stageName { return FuV2StageName(self.stage); }
+
+- (void)reschedule:(NSTimeInterval)interval {
+    [self.heartbeat invalidate];
+    self.heartbeat = nil;
+    __weak typeof(self) weak = self;
+    self.heartbeat = [NSTimer scheduledTimerWithTimeInterval:interval repeats:YES block:^(NSTimer *t) {
+        [weak tick];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:self.heartbeat forMode:NSRunLoopCommonModes];
+}
+
+- (void)setStage:(FuV2Stage)stage {
+    if (_stage == stage) return;
+    _stage = stage;
+    NSTimeInterval interval = 3.0;
+    if (stage == FuV2StageRoomScan || stage == FuV2StageAnalyze) interval = 0.5;
+    else if (stage == FuV2StageParticipate) {
+        interval = [FudaiConfig shared].instantGrab ? 0.24 : 0.5;
+    } else if (stage == FuV2StageDrawWait || stage == FuV2StageSwipe) interval = 0.5;
+    [self reschedule:interval];
+    FuLog(@"状态 → %@", FuV2StageName(stage));
+    [self fireStateChange];
+}
+
+- (void)fireStateChange { if (self.onStateChange) self.onStateChange(); }
+
+- (void)notifyConfigChanged {
+    FudaiConfig *cfg = [FudaiConfig shared];
+    [cfg reload];
+    FuSetQuietLog(cfg.quietLog);
+    [FudaiScan setDanmakuInferAllowed:cfg.danmakuInfer];
+    self.roomEnteredAt = [NSDate date];   // 改参数后不给旧计时坑到
+    self.lastLogSig = nil;
+    if (self.stage == FuV2StageParticipate) {
+        [self reschedule:cfg.instantGrab ? 0.24 : 0.5];
+    }
+    [self fireStateChange];
+}
+
+- (void)probeNow { [[FudaiProbe shared] runAsync]; FuLog(@"手动触发类名探测"); }
+- (void)resetToday { [[FudaiConfig shared] resetToday]; FuLog(@"今日统计已清零"); [self fireStateChange]; }
+
+#pragma mark - 心跳
+
+- (void)tick {
+    if (self.ticking) return;
+    self.ticking = YES;
+    @autoreleasepool {
+        [self tickInner];
+    }
+    self.ticking = NO;
+}
+
+- (void)tickInner {
+    FudaiConfig *cfg = [FudaiConfig shared];
+    [cfg refreshDayIfNeeded];
+    self.tickCount += 1;
+    if (self.tickCount % 8 == 0) [self fireStateChange];
+
+    // 1/12:总开关关 或 非直播间 → 静默(不扫描、不注入、不点按)
+    BOOL live = cfg.master && [FudaiScan looksLikeLiveRoom];
+    if (!live) {
+        if (self.stage != FuV2StageIdle) [self leaveRoom];
+        return;
+    }
+    if (self.stage == FuV2StageIdle) [self enterRoom];
+
+    // 仅检测模式:只观测不点按、不划走(面板开关与巡逻模式都认)
+    if (cfg.detectOnly || cfg.patrolMode == FuPatrolModeDetectOnly) {
+        NSDictionary *snap = [FudaiScan v2LotterySnapshot];
+        if ([snap[@"hasModel"] boolValue] || [FudaiScan hasVisibleViewMatching:FuV2BagKeys()]) {
+            [self logOnce:[NSString stringWithFormat:@"仅检测:发现福袋(剩余%@s,条件%@)",
+                           snap[@"remain"], snap[@"conditionText"] ?: @"?"]];
+        }
+        return;
+    }
+
+    switch (self.stage) {
+        case FuV2StageIdle:        break;
+        case FuV2StageRoomScan:    [self stepRoomScan];   break;
+        case FuV2StageAnalyze:     [self stepAnalyze];    break;
+        case FuV2StageParticipate: [self stepParticipate];break;
+        case FuV2StageDrawWait:    [self stepDrawWait];   break;
+        case FuV2StageSwipe:       [self stepSwipe];      break;
+    }
+}
+
+#pragma mark - 房间生命周期
+
+- (void)enterRoom {
+    self.roomClassChain = [FudaiScan topViewControllerClassChain];
+    self.roomIdentity = [FudaiScan v2RoomIdentity];
+    self.roomEnteredAt = [NSDate date];
+    self.bagRound = 0;
+    self.bagSeen = NO;
+    self.bagGoneSince = nil;
+    self.roundHandled = NO;
+    self.roundJoined = NO;
+    self.roundSignature = nil;
+    self.sentCode = nil;
+    self.actionStep = 0;
+    self.drawWaitUntil = nil;
+    self.drawReported = NO;
+    self.wonThisRoom = NO;
+    self.diamondHandledInRoom = NO;
+    self.swipeRetry = 0;
+    self.joinedInRoom = 0;
+    self.lastLogSig = nil;
+    FuLogKey(@"进入直播间,V2 开始检测(%@)", self.roomClassChain ?: @"?");
+    self.stage = FuV2StageRoomScan;
+}
+
+- (void)leaveRoom {
+    FuLogKey(@"离开直播间,V2 转入静默监控(本房参与 %ld 次)", (long)self.joinedInRoom);
+    self.stage = FuV2StageIdle;
+    self.roomIdentity = nil;
+    self.roomClassChain = nil;
+    self.bagSeen = NO;
+    self.roundHandled = NO;
+    self.drawWaitUntil = nil;
+    self.swipeRetry = 0;
+}
+
+#pragma mark - 划走 + 成功校验(需求 3/7/8)
+
+- (void)swipeAway:(NSString *)reason {
+    if (self.stage == FuV2StageSwipe) return;
+    self.swipeReason = reason;
+    self.swipeRetry = 0;
+    self.swipeStartedAt = [NSDate date];
+    FuLogKey(@"划走下一间:%@", reason);
+    self.stage = FuV2StageSwipe;
+    [self doSwipe];
+}
+
+- (void)doSwipe {
+    BOOL ok = [FudaiScan switchToNextRoom];
+    if (!ok) {
+        FuLog(@"切台调用失败(%@),第 %ld 次重试", self.swipeReason, (long)(self.swipeRetry + 1));
+    }
+    // 指纹基线用进房时的;每次重试重新取当前,防止「已经切了一页但没识别」
+    if (!self.roomIdentity.length) self.roomIdentity = [FudaiScan v2RoomIdentity];
+}
+
+- (void)stepSwipe {
+    NSString *now = [FudaiScan v2RoomIdentity];
+    BOOL changed = now.length && self.roomIdentity.length && ![now isEqualToString:self.roomIdentity];
+    if (changed) {
+        [[FudaiConfig shared] bumpRoom];
+        FuLogKey(@"切台成功(房间指纹已变):%@ → %@", self.roomIdentity, now);
+        [self enterRoom];
+        return;
+    }
+    // 等一帧让滚动动画落地
+    NSTimeInterval elapsed = [[NSDate date] timeIntervalSinceDate:self.swipeStartedAt];
+    if (elapsed < 0.6) return;
+    self.swipeRetry += 1;
+    NSInteger maxRetry = [FudaiConfig shared].switchVerifyMax;
+    if (self.swipeRetry > maxRetry) {
+        FuLogKey(@"切台失败:重试 %ld 次房间指纹未变(%@),暂停本房动作", (long)maxRetry, self.swipeReason);
+        // 不再狂点:回到扫描态但本轮不参与,等用户手动划或新福袋出现
+        self.roundHandled = YES;
+        self.stage = FuV2StageRoomScan;
+        return;
+    }
+    FuLog(@"切台校验未通过(第 %ld 次),重划", (long)self.swipeRetry);
+    self.swipeStartedAt = [NSDate date];
+    [self doSwipe];
+}
+
+#pragma mark - 房间扫描(需求 3/10/11)
+
+- (void)stepRoomScan {
+    // 8:开奖弹窗每拍尝试关(H5 内部 3s 节流)
+    [FudaiScan dismissLotteryResultPopupViaJS];
+
+    FudaiConfig *cfg = [FudaiConfig shared];
+
+    // 10/11:钻石红包优先(免费秒抢),FudaiScan+V2 内部只读文本+数据模型
+    NSDictionary *diamond = [FudaiScan v2DiamondRedpackSnapshot];
+    if ([diamond[@"hasItem"] boolValue] && !self.diamondHandledInRoom) {
+        NSInteger cost = [diamond[@"cost"] integerValue];
+        BOOL free = [diamond[@"free"] boolValue];
+        BOOL spendOK = cfg.allowDiamondSpend && cost > 0 && cost <= cfg.maxDiamondCost;
+        if (free || spendOK) {
+            // 原生状态 3/4/5(已开/耗尽/过期)→本房已处理,不再重试
+            NSInteger ns = [diamond[@"nativeStatus"] integerValue];
+            if (ns == 3 || ns == 4 || ns == 5) {
+                FuLog(@"红包原生状态 %ld,本房不再重试", (long)ns);
+                self.diamondHandledInRoom = YES;
+                return;
+            }
+            if (!free) FuLogKey(@"钻石红包需 %ld 钻,开关与上限均允许,付费开启", (long)cost);
+            else FuLogKey(@"发现免费钻石红包,秒抢(原生状态%ld)", (long)ns);
+            if ([FudaiScan v2GrabDiamondRedpack]) {
+                self.diamondHandledInRoom = YES;
+                [cfg bumpRedpack];
+            } else {
+                [self logOnce:@"钻石红包入口未命中,下拍重试"];
+            }
+        } else {
+            FuLogKey(@"钻石红包需 %ld 钻,未满足免费/开关条件,跳过", (long)cost);
+            self.diamondHandledInRoom = YES;
+        }
+    }
+
+    // 3:福袋检测(数据模型优先,UI 文本兜底)
+    NSDictionary *snap = [FudaiScan v2LotterySnapshot];
+    BOOL hasBag = [snap[@"hasModel"] boolValue] ||
+                  [snap[@"remain"] integerValue] >= 0 ||
+                  [FudaiScan hasVisibleViewMatching:FuV2BagKeys()];
+    if (hasBag) {
+        self.bagGoneSince = nil;
+        self.bagSeen = YES;
+        NSString *sig = [NSString stringWithFormat:@"%@|%@|%@|%@",
+                         snap[@"conditionText"], snap[@"remain"], snap[@"codeText"], snap[@"drawn"]];
+        if (!self.roundHandled || ![sig isEqualToString:self.roundSignature]) {
+            self.bagRound += 1;
+            self.roundHandled = NO;
+            self.roundJoined = NO;
+            self.roundSignature = sig;
+            self.actionStep = 0;
+            self.sentCode = nil;
+            self.drawWaitUntil = nil;
+            self.drawReported = NO;
+            FuLogKey(@"发现福袋(第 %ld 轮)", (long)self.bagRound);
+        }
+        self.stage = FuV2StageAnalyze;
+        return;
+    }
+
+    // 本轮福袋消失 → 若参与过则进开奖等待;否则判定无福袋直接划走
+    if (self.bagSeen) {
+        if (!self.bagGoneSince) self.bagGoneSince = [NSDate date];
+        NSTimeInterval gone = [[NSDate date] timeIntervalSinceDate:self.bagGoneSince];
+        if (gone < 10.0) return;    // 面板切换期的短暂消失不算结束
+        self.bagSeen = NO;
+        if (self.roundJoined) {
+            [self beginDrawWait];
+            return;
+        }
+        [self swipeAway:@"本房福袋已结束且未参与"];
+        return;
+    }
+
+    // 进房后给 bagWaitSec 宽限,超时无福袋划走
+    NSTimeInterval stayed = [[NSDate date] timeIntervalSinceDate:self.roomEnteredAt];
+    if (stayed >= cfg.bagWaitSec) {
+        [self swipeAway:@"进房宽限期内未发现福袋"];
+    }
+}
+
+#pragma mark - 条件解析(需求 4/6/7)
+
+- (void)stepAnalyze {
+    NSDictionary *snap = [FudaiScan v2LotterySnapshot];
+    if (![snap[@"hasModel"] boolValue] && ![FudaiScan hasVisibleViewMatching:FuV2BagKeys()]) {
+        self.stage = FuV2StageRoomScan;
+        return;
+    }
+    FudaiConfig *cfg = [FudaiConfig shared];
+    FuLog(@"第 %ld 轮条件:剩余=%@ 口令=%@ 关注=%@ 分享=%@ 粉丝团=%@(等级%@ 需钻%@) 未知=%@",
+          (long)self.bagRound, snap[@"remain"], snap[@"code"], snap[@"follow"],
+          snap[@"share"], snap[@"fansClub"], snap[@"fansLevel"], snap[@"diamondCost"], snap[@"unknown"]);
+
+    // 4:时间参数过滤
+    NSInteger remain = [snap[@"remain"] integerValue];
+    if (cfg.maxDrawWaitSec > 0 && remain > cfg.maxDrawWaitSec) {
+        [self swipeAway:[NSString stringWithFormat:@"剩余 %lds 超过只抢 %lds 设置",
+                         (long)remain, (long)cfg.maxDrawWaitSec]];
+        return;
+    }
+    if ([snap[@"drawn"] boolValue]) {
+        FuLog(@"福袋已开奖(realDrawTime),等待下一轮");
+        self.roundHandled = YES;
+        [self beginDrawWait];
+        return;
+    }
+    if ([snap[@"ordered"] integerValue] == 1) {
+        FuLog(@"数据模型显示已参与(userHasOrdered=1),不重复点");
+        self.roundHandled = YES;
+        self.roundJoined = YES;
+        [self beginDrawWait];
+        return;
+    }
+
+    // 6/7:逐条件按开关判定,任一不满足立刻划走
+    if ([snap[@"unknown"] boolValue]) {
+        [self swipeAway:@"存在无法识别的福袋条件"]; return;
+    }
+    if ([snap[@"follow"] boolValue] && !cfg.autoFollow) {
+        [self swipeAway:@"需关注但「关注自动点」未开"]; return;
+    }
+    if ([snap[@"share"] boolValue] && !cfg.autoShare) {
+        [self swipeAway:@"需分享但「分享自动」未开"]; return;
+    }
+    if ([snap[@"fansClub"] boolValue]) {
+        NSInteger cost = [snap[@"diamondCost"] integerValue];
+        if (!cfg.autoJoinFansClub) { [self swipeAway:@"需粉丝团但「粉丝团自动加」未开"]; return; }
+        if (cost > 0 && (!cfg.allowDiamondSpend || cost > cfg.maxDiamondCost)) {
+            [self swipeAway:[NSString stringWithFormat:@"粉丝团需 %ld 钻,开关/上限不允许", (long)cost]];
+            return;
+        }
+    }
+    if (![snap[@"code"] boolValue] && !cfg.codeCommentAuto) {
+        [self swipeAway:@"非口令福袋且口令评论未开"]; return;
+    }
+
+    FuLog(@"条件全部满足,开始参与(第 %ld 轮)", (long)self.bagRound);
+    self.actionStep = 0;
+    self.lastActionAt = nil;
+    self.stage = FuV2StageParticipate;
+}
+
+#pragma mark - 参与(需求 5/6/11)
+
+- (void)stepParticipate {
+    FudaiConfig *cfg = [FudaiConfig shared];
+    NSDictionary *snap = [FudaiScan v2LotterySnapshot];
+    if (![snap[@"hasModel"] boolValue] && ![FudaiScan hasVisibleViewMatching:FuV2BagKeys()]) {
+        self.stage = FuV2StageRoomScan;
+        return;
+    }
+    if (self.actionStep == 0) {
+        // 关注 → 分享 → 粉丝团,各自开关受控,失败不阻断(下一步继续)
+        if ([snap[@"follow"] boolValue] && cfg.autoFollow) {
+            if ([FudaiScan v2FollowAnchor]) FuLogKey(@"已自动点关注");
+            else FuLog(@"关注按钮未命中,继续后续步骤");
+        }
+        self.actionStep = 1;
+        return;
+    }
+    if (self.actionStep == 1) {
+        if ([snap[@"share"] boolValue] && cfg.autoShare) {
+            if ([FudaiScan v2ShareRoom]) FuLogKey(@"已打开分享面板(需确认分享目标)");
+            else FuLog(@"分享入口未命中,继续后续步骤");
+        }
+        self.actionStep = 2;
+        return;
+    }
+    if (self.actionStep == 2) {
+        if ([snap[@"fansClub"] boolValue] && cfg.autoJoinFansClub) {
+            if ([FudaiScan v2JoinFansClub]) FuLogKey(@"已点加入粉丝团");
+            else FuLog(@"粉丝团入口未命中,继续后续步骤");
+        }
+        self.actionStep = 3;
+        return;
+    }
+    if (self.actionStep == 3) {
+        // 口令必须点在"参与"之前(面板打开后口令文案会消失)
+        if ([snap[@"code"] boolValue] && cfg.codeCommentAuto) {
+            NSString *code = snap[@"codeText"];
+            if (code.length && ![code isEqualToString:self.sentCode]) {
+                self.sentCode = code;
+                FuLogKey(@"发送口令:%@", code);
+                __weak typeof(self) weak = self;
+                [FudaiScan injectComment:code completion:^(BOOL ok) {
+                    if (!ok) FuLog(@"评论发送未确认(可能输入框未就绪)");
+                    [weak fireStateChange];
+                }];
+            }
+        }
+        self.actionStep = 4;
+        return;
+    }
+    if (self.actionStep == 4) {
+        [FudaiScan v2OpenLotteryPanel];
+        if ([FudaiScan v2JoinLottery]) {
+            FuLogKey(@"参与福袋(第 %ld 轮)", (long)self.bagRound);
+            self.roundJoined = YES;
+            self.roundHandled = YES;
+            [cfg bumpJoin];
+            self.joinedInRoom += 1;
+            [self beginDrawWait];
+        } else {
+            [self logOnce:@"参与按钮未命中,继续快速通道重试"];
+        }
+        self.lastActionAt = [NSDate date];
+    }
+}
+
+#pragma mark - 开奖监控(需求 8)
+
+- (void)beginDrawWait {
+    NSInteger wait = [FudaiConfig shared].drawWaitSec;
+    if (wait < 10) wait = 10;
+    self.drawWaitUntil = [[NSDate date] dateByAddingTimeInterval:wait];
+    self.drawReported = NO;
+    self.stage = FuV2StageDrawWait;
+}
+
+- (void)stepDrawWait {
+    [FudaiScan dismissLotteryResultPopupViaJS];
+
+    // 中奖横幅(可见文本命中)
+    if (!self.wonThisRoom && [FudaiScan hasVisibleViewMatching:FuV2WinKeys()]) {
+        self.wonThisRoom = YES;
+        [[FudaiConfig shared] bumpWin];
+        FuLogKey(@"中奖!");
+        [self fireStateChange];
+    }
+
+    NSDictionary *snap = [FudaiScan v2LotterySnapshot];
+    BOOL drawn = [snap[@"drawn"] boolValue] || ![snap[@"hasModel"] boolValue];
+    if (drawn && !self.drawReported && self.roundJoined) {
+        self.drawReported = YES;
+        FuLogKey(@"开奖结果:%@", self.wonThisRoom ? @"中奖" : @"未中奖");
+        self.roundJoined = NO;
+        // 开奖后立刻允许下一轮(同房间新福袋)
+        self.roundHandled = NO;
+        self.bagSeen = NO;
+        self.bagGoneSince = nil;
+    }
+
+    // 等待期内发现新福袋 → 回到扫描/分析
+    if ([snap[@"hasModel"] boolValue] && ![snap[@"drawn"] boolValue]) {
+        NSString *sig = [NSString stringWithFormat:@"%@|%@|%@|%@",
+                         snap[@"conditionText"], snap[@"remain"], snap[@"codeText"], snap[@"drawn"]];
+        if (![sig isEqualToString:self.roundSignature]) {
+            FuLogKey(@"开奖等待期发现新福袋,立即参与");
+            self.drawWaitUntil = nil;
+            self.roundHandled = NO;
+            self.roundSignature = sig;
+            self.stage = FuV2StageAnalyze;
+            return;
+        }
+    }
+
+    if (!self.drawWaitUntil) {
+        // 没设等待(参数 0)或已结束 → 划走
+        [self swipeAway:@"开奖后未发现新福袋"];
+        return;
+    }
+    if ([[NSDate date] timeIntervalSinceDate:self.drawWaitUntil] >= 0) {
+        self.drawWaitUntil = nil;
+        [self swipeAway:[NSString stringWithFormat:@"开奖后等待 %lds 到期,无新福袋",
+                         (long)[FudaiConfig shared].drawWaitSec]];
+    } else {
+        [self logOnce:[NSString stringWithFormat:@"开奖等待中(剩 %.0fs)",
+                       [self.drawWaitUntil timeIntervalSinceDate:[NSDate date]]]];
+    }
+}
+
+#pragma mark - 日志与对外文本
+
+- (void)logOnce:(NSString *)text {
+    if (!text.length || [text isEqualToString:self.lastLogSig]) return;
+    self.lastLogSig = text;
+    FuLog(@"%@", text);
+}
+
+- (NSString *)engineLine {
+    return [NSString stringWithFormat:@"V2 状态机 · %@ · v%@", FuV2StageName(self.stage), FUDAI_VER];
+}
+
+- (NSString *)stateSummary {
+    FudaiConfig *cfg = [FudaiConfig shared];
+    if (!cfg.master) return @"已停止";
+    if (self.stage == FuV2StageIdle) return @"静默监控(非直播间)";
+    return [NSString stringWithFormat:@"运行中 · %@ · %@", FuPatrolModeName(cfg.patrolMode), FuV2StageName(self.stage)];
+}
+
+- (NSString *)diagnosticText {
+    FudaiConfig *cfg = [FudaiConfig shared];
+    NSMutableArray *lines = [NSMutableArray array];
+    [lines addObject:@"===== 抖音福袋助手 V2 诊断 ====="];
+    [lines addObject:[NSString stringWithFormat:@"版本: %@ (build %@)", FUDAI_VER, FUDAI_BUILD]];
+    [lines addObject:[NSString stringWithFormat:@"当前:%@  阶段:%@", [self stateSummary], FuV2StageName(self.stage)]];
+    [lines addObject:[NSString stringWithFormat:@"房间:第 %ld 轮 · 本房参与 %ld 次 · 开奖等待 %@",
+                      (long)self.bagRound, (long)self.joinedInRoom,
+                      self.drawWaitUntil ? [NSString stringWithFormat:@"%.0fs", [self.drawWaitUntil timeIntervalSinceDate:[NSDate date]]] : @"无"]];
+    [lines addObject:@"-- 开关 --"];
+    [lines addObject:[NSString stringWithFormat:@"主开关:%d 仅检测:%d 口令:%d 关注:%d 分享:%d 粉丝团:%d 花钻:%d 钻石红包:%d 秒抢:%d 静默:%d",
+                      cfg.master, cfg.detectOnly, cfg.codeCommentAuto, cfg.autoFollow, cfg.autoShare,
+                      cfg.autoJoinFansClub, cfg.allowDiamondSpend, cfg.diamondRedpackAuto,
+                      cfg.instantGrab, cfg.quietLog]];
+    [lines addObject:@"-- 参数 --"];
+    [lines addObject:[NSString stringWithFormat:@"只抢 %lds 内开奖 · 开奖后等 %lds · 宽限 %lds · 切台校验重试 %ld · 花钻上限 %ld",
+                      (long)cfg.maxDrawWaitSec, (long)cfg.drawWaitSec, (long)cfg.bagWaitSec,
+                      (long)cfg.switchVerifyMax, (long)cfg.maxDiamondCost]];
+    [lines addObject:[NSString stringWithFormat:@"今日参与 %ld · 中奖 %ld · 巡逻房间 %ld · 红包 %ld",
+                      (long)cfg.todayJoin, (long)cfg.todayWin, (long)cfg.patrolRooms, (long)cfg.todayRedpack]];
+    [lines addObject:@"-- 类名探测 --"];
+    [lines addObject:[[FudaiProbe shared].result reportText] ?: @"(尚未完成)"];
+    [lines addObject:@"-- 可见文本 --"];
+    [lines addObject:[FudaiScan joinedTextsLimit:30]];
+    [lines addObject:@"-- 日志 --"];
+    [lines addObject:FuLogSnapshot()];
+    return [lines componentsJoinedByString:@"\n"];
+}
+
+@end

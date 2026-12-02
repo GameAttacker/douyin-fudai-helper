@@ -1,0 +1,9 @@
+Package: com.zhipu.fudaihelper.v2
+Name: 抖音福袋助手 V2 (状态机版)
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: V2 全新状态机引擎,UI 与原版一致。非直播间静默监控、进房自动扫描、无福袋划走+指纹校验、时间/多条件参数化、口令福袋秒抢、关注/分享/粉丝团/钻石花费独立开关、免费钻石红包秒抢、开奖弹窗关闭+等待新福袋、日志静默。
+Maintainer: liudubin
+Author: liudubin
+Section: Tweaks
+Depends: mobilesubstrate
