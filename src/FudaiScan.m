@@ -13,6 +13,9 @@ static const NSInteger kMaxWalkDepth = 60;
 // H5 注入真实点中「参与福袋」的时刻(异步 JS 回调打点),引擎据此确认参与成功。
 static NSDate *sJoinClickedAt = nil;
 
+// 本轮 lotteryItemClick(toggle) 直调次数,进房/新一轮清零,防面板反复开关死循环。
+static NSInteger sLotteryOpenAttempts = 0;
+
 const NSInteger FudaiUITagMin = 209530;
 const NSInteger FudaiUITagMax = 209539;
 
@@ -1721,19 +1724,30 @@ static NSMutableArray *sLotteryFragments = nil;
     // 把刚打开的面板关掉(实测 0.7.21 开→关→开)。加 1.5s 冷却:直调后给 H5 加载留时间。
     static NSDate *lastToggleAt = nil;
     if (lastToggleAt && [now timeIntervalSinceDate:lastToggleAt] < 1.5) return NO;
+    // 14:13 实测死循环:lotteryPanelShowing 因 hybrid.view 拿不到恒 NO,
+    // 每 1.5s 直调一次(toggle)→面板开了又关,刷 60+ 次仍点不中参与。
+    // 本轮最多直调 6 次(约 9s),之后停手,交给引擎超时熔断划走换房。
+    // 进房/新一轮由 resetLotteryOpenAttempts 清零。
+    if (sLotteryOpenAttempts >= 6) return NO;
     id fragment = [self currentLotteryFragment];
     if (!fragment) return NO;
     SEL sel = NSSelectorFromString(@"lotteryItemClick");
     if (![fragment respondsToSelector:sel]) return NO;
     @try {
         lastToggleAt = now;
+        sLotteryOpenAttempts += 1;
         ((void (*)(id, SEL))objc_msgSend)(fragment, sel);
-        FuLog(@"已直调 Fragment.lotteryItemClick 打开福袋面板");
+        FuLog(@"已直调 Fragment.lotteryItemClick 打开福袋面板(%ld/6)", (long)sLotteryOpenAttempts);
         return YES;
     } @catch (NSException *e) {
         FuLog(@"lotteryItemClick 直调失败:%@", e.name);
         return NO;
     }
+}
+
+// 进房/新一轮清零 lotteryItemClick 直调计数(配合 6 次上限,防 toggle 死循环)
++ (void)resetLotteryOpenAttempts {
+    sLotteryOpenAttempts = 0;
 }
 
 // 面板展开时的无障碍树 dump(节流 30s):

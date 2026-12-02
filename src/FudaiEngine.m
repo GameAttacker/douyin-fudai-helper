@@ -65,6 +65,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 @property (copy, nonatomic) NSString *sentCode;        // 本轮已发口令
 @property (assign, nonatomic) NSInteger actionStep;    // 参与动作分步推进
 @property (strong, nonatomic) NSDate *lastActionAt;
+@property (strong, nonatomic) NSDate *participateSince; // 本轮参与阶段起点(超时熔断用)
 @property (strong, nonatomic) NSDate *dataReadySince;  // 福袋数据首次就绪时刻(等 remain/条件填齐)
 @property (assign, nonatomic) BOOL codeJoinTriggered;   // 本轮口令成功后是否已直触参与
 @property (assign, nonatomic) BOOL clearedWakeDone;     // 本房是否已做过清屏唤醒(避免反复点画面)
@@ -239,9 +240,11 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     self.sentCode = nil;
     self.actionStep = 0;
     self.dataReadySince = nil;
+    self.participateSince = nil;
     self.codeJoinTriggered = NO;
     self.clearedWakeDone = NO;
-    [FudaiScan resetJoinClicked];   // 新房间清掉上一房的 H5 参与点击标记
+    [FudaiScan resetJoinClicked];        // 新房间清掉上一房的 H5 参与点击标记
+    [FudaiScan resetLotteryOpenAttempts]; // 清掉上一房的面板直调计数(防 toggle 死循环带进新房)
     self.joinedAt = nil;
     self.popupDismissed = NO;
     self.drawWaitUntil = nil;
@@ -292,25 +295,29 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 - (void)stepSwipe {
     NSString *now = [FudaiScan v2RoomIdentity];
     BOOL textChanged = now.length && self.roomIdentity.length && ![now isEqualToString:self.roomIdentity];
-    // 关键:文本指纹变了还不够。抖音信息流是同一个 scrollView,滚动时主播名可能在
-    // 「推荐流卡片」之间跳变,但福袋还是同一个(剩余时间连续递减)。必须再验证福袋确实变了。
     NSDictionary *snap = [FudaiScan v2LotterySnapshot];
     BOOL bagGone = ![snap[@"hasModel"] boolValue];
     NSInteger newRemain = bagGone ? -1 : [snap[@"remain"] integerValue];
-    // 真换房:福袋消失,或剩余时间明显回升(新福袋剩余 >> 切台时),而不是接着倒数
     BOOL bagChanged = bagGone || (self.swipeBagRemain >= 0 && newRemain > self.swipeBagRemain + 5);
-    if (textChanged && bagChanged) {
+
+    // 14:12 实测回归:清屏房福袋剩余一直递减(522→499),文本指纹(主播名+页号 p0→p20)
+    // 明明每次都在变,却被 bagChanged 判据挡住「假切台」,连续滑 20 屏卡死。
+    // v2RoomIdentity 现在含页号(round(offset/屏高)),真换房必然跨页、文本必变,
+    // 亚像素抖动不会误判——textChanged 本身已足够可靠,不再用福袋剩余二次否决。
+    // 福袋剩余递减只作为日志信息,不再阻断换房。
+    if (textChanged) {
         [[FudaiConfig shared] bumpRoom];
         FuLogKey(@"切台成功(房间已变):%@ → %@ · 福袋%@", self.roomIdentity, now,
-                 bagGone ? @"已消失" : [NSString stringWithFormat:@"剩余 %ld→%lds", (long)self.swipeBagRemain, (long)newRemain]);
+                 bagGone ? @"已消失" : [NSString stringWithFormat:@"剩余 %ld→%lds(不阻塞换房)",
+                                        (long)newRemain]);
         [self enterRoom];
         return;
     }
-    if (textChanged && !bagChanged) {
-        // 文本变了但福袋没变(旧福袋还在倒数)——这是信息流滚动的假象,继续划,不当成换房
-        FuLog(@"文本变了但福袋仍是同一个(剩余 %lds),判定假切台,继续划", (long)newRemain);
-        self.roomIdentity = now;   // 更新基线,避免下一拍又拿旧文本比
-        // 继续走下面的超时重试逻辑(不 return,让 elapsed 到期后重划)
+    if (!textChanged && bagChanged) {
+        // 文本没变但福袋变了:可能是同一直播间的福袋切换,也算有效变化,进分析态
+        FuLog(@"房间文本未变但福袋已变(剩余 %lds),重新检测", (long)newRemain);
+        [self enterRoom];
+        return;
     }
     // 等一帧让滚动动画落地
     NSTimeInterval elapsed = [[NSDate date] timeIntervalSinceDate:self.swipeStartedAt];
@@ -365,6 +372,25 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         }
     }
 
+    // bug1 清屏画面优先检测:抖音清屏后所有 UI(含福袋浮标/评论入口)隐藏,
+    // 但 Fragment 可能已登记(hasModel=YES)。必须在福袋判定之前先识别清屏,
+    // 否则会带着「有福袋但数据没渲染」直接进 Analyze/划走,用户看到的就是
+    // 「一直滑屏,根本没检测福袋」。
+    NSTimeInterval stayed = [[NSDate date] timeIntervalSinceDate:self.roomEnteredAt];
+    NSTimeInterval grace = cfg.bagDetectDelaySec + cfg.bagWaitSec;
+    NSString *joinedText = [FudaiScan joinedTextsLimit:12] ?: @"";
+    BOOL looksCleared = joinedText.length == 0;
+    // 清屏唤醒:文本为空且尚未唤醒过,进房过了初始等待就点一次画面中上部唤出 UI。
+    // 不要求「未发现福袋」——清屏时 Fragment 已登记也要先唤醒,让浮标/数据渲染。
+    if (looksCleared && !self.clearedWakeDone && stayed >= cfg.bagDetectDelaySec) {
+        self.clearedWakeDone = YES;
+        if ([FudaiScan wakeClearedLiveUI]) {
+            FuLog(@"清屏画面:尝试唤醒后重新计时检测");
+            self.roomEnteredAt = [NSDate date];   // 给唤醒后的 UI 渲染留完整宽限
+            return;
+        }
+    }
+
     // 3:福袋检测(数据模型优先,UI 文本兜底)
     NSDictionary *snap = [FudaiScan v2LotterySnapshot];
     BOOL hasBag = [snap[@"hasModel"] boolValue] ||
@@ -382,10 +408,12 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
             self.actionStep = 0;
             self.sentCode = nil;
             self.dataReadySince = nil;
+            self.participateSince = nil;
             self.codeJoinTriggered = NO;
             self.joinedAt = nil;
             self.drawWaitUntil = nil;
             self.drawReported = NO;
+            [FudaiScan resetLotteryOpenAttempts];   // 新一轮清面板直调计数
             FuLogKey(@"发现福袋(第 %ld 轮)", (long)self.bagRound);
         }
         self.stage = FuV2StageAnalyze;
@@ -406,21 +434,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         return;
     }
 
-    // bug1 清屏画面:用户双击/长按隐藏了直播 UI,福袋浮标和评论入口一起消失,
-    // 视图文本抓不到。表现为「可见文本为空 + 宽限快要到期还没发现福袋」。
-    // 这时先单击画面中上部唤醒 UI,再重新计宽限给它一次检测机会(只做一次)。
-    NSTimeInterval stayed = [[NSDate date] timeIntervalSinceDate:self.roomEnteredAt];
-    NSTimeInterval grace = cfg.bagDetectDelaySec + cfg.bagWaitSec;
-    NSString *joinedText = [FudaiScan joinedTextsLimit:12] ?: @"";
-    BOOL looksCleared = joinedText.length == 0 && ![FudaiScan hasVisibleViewMatching:FuV2BagKeys()];
-    if (looksCleared && !self.clearedWakeDone && stayed >= cfg.bagDetectDelaySec) {
-        self.clearedWakeDone = YES;
-        if ([FudaiScan wakeClearedLiveUI]) {
-            FuLog(@"清屏画面:尝试唤醒后重新计时检测");
-            self.roomEnteredAt = [NSDate date];   // 给唤醒后的 UI 渲染留完整宽限
-            return;
-        }
-    }
+    // 无福袋且非清屏(或已唤醒过):宽限到期就划走
     if (stayed >= grace) {
         [self swipeAway:[NSString stringWithFormat:@"进房等 %lds+宽限 %lds 内未发现福袋",
                          (long)cfg.bagDetectDelaySec, (long)cfg.bagWaitSec]];
@@ -521,6 +535,8 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     FuLog(@"条件全部满足,开始参与(第 %ld 轮)", (long)self.bagRound);
     self.actionStep = 0;
     self.lastActionAt = nil;
+    self.participateSince = nil;
+    [FudaiScan resetLotteryOpenAttempts];   // 参与开始,面板直调计数从头计
     self.stage = FuV2StageParticipate;
 }
 
@@ -586,6 +602,16 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         return;
     }
     if (self.actionStep == 4) {
+        // 参与超时熔断(14:13 死循环兜底):面板反复 toggle、JS 一直 nf 时,
+        // 最多给 20s,超时就划走换房,不在一个福袋上无限空转。
+        // lastActionAt 在每次尝试末尾刷新,这里只在首次进入时记起点。
+        if (!self.participateSince) self.participateSince = [NSDate date];
+        NSTimeInterval spent = [[NSDate date] timeIntervalSinceDate:self.participateSince];
+        if (spent > 20.0) {
+            FuLogKey(@"参与超时 %.0fs,放弃本房换下一间", spent);
+            [self swipeAway:@"参与超时(面板/按钮长时间点不中)"];
+            return;
+        }
         [FudaiScan v2OpenLotteryPanel];
         if ([FudaiScan v2JoinLottery]) {
             FuLogKey(@"参与福袋(第 %ld 轮)%@", (long)self.bagRound,

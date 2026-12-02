@@ -74,6 +74,9 @@ extern BOOL FuIsOwnChrome(UIView *view);
 /// 方法⑤:直调已登记 Fragment 的 lotteryItemClick(官方"点福袋"入口,含埋点+打开面板)
 + (BOOL)invokeFragmentLotteryItemClick;
 
+/// 清零 lotteryItemClick 本轮直调次数(进房/新一轮调用,防 toggle 死循环)
++ (void)resetLotteryOpenAttempts;
+
 /// 参与状态直读:fragment.store.currentLottery.userHasOrdered(YES=已参与,nil=未知)
 + (NSNumber *)lotteryUserHasOrdered;
 

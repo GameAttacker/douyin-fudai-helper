@@ -35,6 +35,31 @@ static NSString *FuV2CondText(id cond) {
     return text;
 }
 
+/// 从「口令条件」直接提取纯口令文本(content 优先;desc 取冒号后)。
+/// 清屏/面板态下浮动视图 IESLiveLotteryFloatingView 可能没渲染,
+/// extractCodeFromLotteryModel 会返回 nil,但 Fragment.store 的条件数组仍在,
+/// 直接从条件模型提取才可靠(实测 14:13:53 条件模型有口令,codeText 却为空)。
+static NSString *FuV2CodeTextOfCond(id cond) {
+    if (![cond isKindOfClass:[NSObject class]]) return @"";
+    NSString *content = nil;
+    @try { content = [cond valueForKey:@"content"]; } @catch (NSException *e) { }
+    if ([content isKindOfClass:[NSString class]] && content.length >= 2 && content.length <= 30) {
+        return content;
+    }
+    NSString *desc = nil;
+    @try { desc = [cond valueForKey:@"description_p"]; } @catch (NSException *e) { }
+    if ([desc isKindOfClass:[NSString class]]) {
+        NSRange colon = [desc rangeOfString:@":"];
+        if (colon.location == NSNotFound) colon = [desc rangeOfString:@"："];
+        if (colon.location != NSNotFound && colon.location + 1 < desc.length) {
+            NSString *code = [[desc substringFromIndex:colon.location + 1]
+                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (code.length >= 2 && code.length <= 30) return code;
+        }
+    }
+    return @"";
+}
+
 static NSInteger FuV2DiamondCostOf(id cond) {
     if (![cond isKindOfClass:[NSObject class]]) return 0;
     NSInteger cost = 0;
@@ -177,12 +202,12 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
 
     NSString *codeText = hasModel ? [FudaiScan extractCodeFromLotteryModel] : nil;
     if (!codeText.length) codeText = [FudaiScan extractCodeQuiet:YES];
-    snap[@"codeText"] = codeText ?: @"";
 
     NSArray *conds = hasModel ? [FudaiScan currentLotteryConditions] : nil;
     BOOL code = NO, follow = NO, share = NO, fans = NO, unknown = NO;
     NSInteger cost = 0, level = 0;
     NSMutableArray *texts = [NSMutableArray array];
+    NSString *modelCode = nil;   // 从条件模型直接提取的口令(不依赖浮动视图渲染)
     for (id cond in conds ?: @[]) {
         NSString *text = FuV2CondText(cond);
         // 「手动参与」/type=6 是「点参与按钮」的动作提示,不是需要处理的条件,忽略。
@@ -206,9 +231,16 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
         else if ([text rangeOfString:@"分享"].location != NSNotFound) share = YES;
         else if ([text rangeOfString:@"口令"].location != NSNotFound ||
                  [text rangeOfString:@"评论"].location != NSNotFound ||
-                 [text rangeOfString:@"发送"].location != NSNotFound) code = YES;
+                 [text rangeOfString:@"发送"].location != NSNotFound) {
+            code = YES;
+            if (!modelCode.length) modelCode = FuV2CodeTextOfCond(cond);
+        }
         else unknown = YES;
     }
+    // 口令文本兜底:浮动视图/可见文本都没渲染时,直接用条件模型里的 content/desc。
+    // 这是「口令=1 却不发口令」的根因——之前 codeText 空就被 actionStep3 跳过。
+    if (!codeText.length) codeText = modelCode;
+    snap[@"codeText"] = codeText ?: @"";
     // 口令常见形态:模型口令字段就绪 + 只有一条未识别条件,按口令处理
     if (codeText.length && conds.count == 1 && !follow && !share && !fans) code = YES;
     if (codeText.length && !code && !unknown && !follow && !share && !fans) code = YES;
@@ -256,9 +288,12 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
     NSDate *now = [NSDate date];
     if (lastOpenAt && [now timeIntervalSinceDate:lastOpenAt] < 1.5) return NO;
     lastOpenAt = now;
+
     // lotteryItemClick 是最可靠的打开入口,且是 toggle 型。无论它这次是否真的发起
     // (冷却期会返回 NO),都直接返回,不再叠加点浮球/文本——否则两个 toggle 叠加
     // 会把刚打开的面板又关掉。下一拍(1.5s 后)由 lotteryPanelShowing 确认是否展开。
+    // 直调的「本轮次数上限」在 FudaiScan.invokeFragmentLotteryItemClick 内管控,
+    // 防止 14:13 那种 hybrid.view 恒 NO 导致每 1.5s toggle 一次、刷 60+ 次的死循环。
     return [FudaiScan invokeFragmentLotteryItemClick];
 }
 
