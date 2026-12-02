@@ -704,27 +704,44 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
 }
 
 + (void)dismissLotteryPopupExec:(void (^)(BOOL clicked))done {
+    // 实测:中奖结果弹窗可能只有右上角 ❌ 图标,没有「知道了」文字。
+    // 旧逻辑把「知道了」当硬门槛,直接 return 'nf',弹窗永远关不掉。
+    // 新版:①任一结果特征词即认弹窗(不再要求"知道了");
+    //      ②文字按钮 / ❌字符 / class 含 close 三路找关闭按钮;
+    //      ③优先选「弹窗容器内」的按钮(inPop),避免误点礼物/任务面板的关闭键。
     NSString *js = @"(function(){"
-        "var b=document.body;"
-        "var t=b?(b.innerText||b.textContent||''):'';"
-        "if(t.indexOf('知道了')<0)return 'nf';"
-        "var popup=(t.indexOf('没抽中')>=0||t.indexOf('恭喜中奖')>=0||"
-        " t.indexOf('中奖记录')>=0||t.indexOf('查看幸运观众')>=0||t.indexOf('好运气')>=0);"
-        "if(!popup)return 'nf';"
-        "var nodes=document.querySelectorAll('button,a,div,span,p,[role=button]');"
-        "var best=null,bt='';"
+        "function hasW(s){return s.indexOf('没抽中')>=0||s.indexOf('中奖记录')>=0||"
+        " s.indexOf('恭喜中奖')>=0||s.indexOf('查看幸运观众')>=0||s.indexOf('好运气')>=0||"
+        " s.indexOf('开奖结果')>=0||s.indexOf('未中奖')>=0||s.indexOf('再接再厉')>=0||"
+        " s.indexOf('谢谢参与')>=0||s.indexOf('知道了')>=0;}"
+        "var b=document.body,t=b?(b.innerText||b.textContent||''):'';"
+        "if(!hasW(t))return 'nf';"
+        "function inPop(e){var a=e,d=0;while(a&&d++<6){var s=a.innerText||a.textContent||'';"
+        " if(hasW(s))return true;a=a.parentElement;}return false;}"
+        "var nodes=document.querySelectorAll('button,a,div,span,p,i,em,[role=button]');"
+        "var best=null,bt='',bs=0;"
+        "var txt=['知道了','我知道了','确定','好的','关闭','领奖'];"
+        "var ico=['×','✕','✖','✘','╳','x','X'];"
         "for(var i=0;i<nodes.length;i++){"
-        " var e=nodes[i];"
+        " var e=nodes[i],r=e.getBoundingClientRect();"
+        " if(r.width<=0||r.height<=0)continue;"
+        " var ip=inPop(e),small=r.width<60&&r.height<60;"
         " var s=(e.innerText||e.textContent||'').replace(/\\s+/g,'');"
-        " if(!s||s.length>8)continue;"
-        " if(s.indexOf('知道了')>=0){if(!best||s.length<bt.length){best=e;bt=s;}}"
+        " var c='';try{c=((e.className&&e.className.toString)?e.className.toString():'')"
+        "  +' '+(e.getAttribute('aria-label')||'');}catch(ex){}"
+        " var hit=0,label='';"
+        " if(s.length<=2){for(var j=0;j<ico.length;j++){if(s===ico[j]){hit=ip?5:2;label=s;break;}}}"
+        " if(!hit){for(var j2=0;j2<txt.length;j2++){"
+        "  if(s===txt[j2]||(s.length<=8&&s.indexOf(txt[j2])>=0)){hit=ip?4:1;label=s;break;}}}"
+        " if(!hit&&/close|dismiss|关闭/i.test(c)&&small){hit=ip?3:1;label='close';}"
+        " if(hit&&(!best||hit>bs||(hit===bs&&s.length<bt.length))){best=e;bt=label||s||'close';bs=hit;}"
         "}"
         "if(!best)return 'nf';"
-        "var r=best.getBoundingClientRect();"
-        "var o={clientX:r.left+r.width/2,clientY:r.top+r.height/2,bubbles:true,cancelable:true,view:window};"
+        "var rr=best.getBoundingClientRect();"
+        "var o={clientX:rr.left+rr.width/2,clientY:rr.top+rr.height/2,bubbles:true,cancelable:true,view:window};"
         "var evs=['touchstart','touchend','mousedown','mouseup','click'];"
-        "for(var k=0;k<evs.length;k++){try{best.dispatchEvent(new Event(evs[k],o));}catch(e){}}"
-        "try{best.click();}catch(e){}"
+        "for(var k=0;k<evs.length;k++){try{best.dispatchEvent(new Event(evs[k],o));}catch(ex){}}"
+        "try{best.click();}catch(ex){}"
         "return 'clicked:'+bt;"
         "})()";
     [self evalJSInPanelWebViews:js
@@ -735,7 +752,7 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
             NSDate *n2 = [NSDate date];
             if (!lastOk || [n2 timeIntervalSinceDate:lastOk] > 5.0) {
                 lastOk = n2;
-                FuLogKey(@"已点「知道了」关闭开奖结果弹窗");
+                FuLogKey(@"已关闭开奖结果弹窗(%@)", desc);
             }
         }
         // nf=无弹窗,none=无 WebView:静默,不打日志

@@ -71,6 +71,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 
 @property (strong, nonatomic) NSDate *drawWaitUntil;   // 开奖后等待截止
 @property (strong, nonatomic) NSDate *joinedAt;        // 本轮参与成功时刻(防参与后立刻误判新福袋)
+@property (assign, nonatomic) BOOL popupDismissed;     // 开奖结果弹窗是否已确认关闭(成功打标记,不再每拍烧线程)
 @property (assign, nonatomic) BOOL drawReported;
 @property (assign, nonatomic) BOOL wonThisRoom;
 
@@ -242,6 +243,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     self.clearedWakeDone = NO;
     [FudaiScan resetJoinClicked];   // 新房间清掉上一房的 H5 参与点击标记
     self.joinedAt = nil;
+    self.popupDismissed = NO;
     self.drawWaitUntil = nil;
     self.drawReported = NO;
     self.wonThisRoom = NO;
@@ -615,12 +617,16 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     NSDictionary *snap = [FudaiScan v2LotterySnapshot];
     BOOL drawn = [snap[@"drawn"] boolValue] || ![snap[@"hasModel"] boolValue];
 
-    // 静默等待期:开奖结果弹窗一旦出现就强制关(0 节流),避免弹窗挡住后续判定。
-    // 只有还没报过开奖结果时才扫描弹窗,报过后交给下一轮的 stepRoomScan 兜底,不重复烧线程。
-    if (!self.drawReported) {
+    // 静默等待期:弹窗往往比数据模型的开奖状态晚到几秒~十几秒。
+    // 旧逻辑 drawReported 一置位就不再关窗,弹窗从此无人处理、一直挡着(实测 bug)。
+    // 新版:持续强制关窗(0 节流)直到 JS 确认点中「知道了/❌」,打标记后停;2s 一拍开销可忽略。
+    if (!self.popupDismissed) {
         __weak typeof(self) weak = self;
         [FudaiScan dismissLotteryResultPopupForce:^(BOOL clicked) {
-            if (clicked) [weak fireStateChange];
+            if (clicked) {
+                weak.popupDismissed = YES;
+                [weak fireStateChange];
+            }
         }];
     }
 
@@ -638,8 +644,11 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         self.roundHandled = NO;
         self.bagSeen = NO;
         self.bagGoneSince = nil;
-        // 弹窗可能比数据模型晚到:再强制补关一次,随后主动复查一轮(不等 2s 心跳)
-        [FudaiScan dismissLotteryResultPopupForce:nil];
+        // 弹窗可能比数据模型晚到:再强制补关一次(成功则打标记停),随后主动复查一轮
+        __weak typeof(self) weak = self;
+        [FudaiScan dismissLotteryResultPopupForce:^(BOOL clicked) {
+            if (clicked) weak.popupDismissed = YES;
+        }];
         [self checkDrawWaitNewRound];
         return;
     }
