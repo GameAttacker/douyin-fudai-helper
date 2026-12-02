@@ -2099,6 +2099,40 @@ static NSMutableArray *sLotteryFragments = nil;
     FuLog(@"切台:偏移 (%.0f,%.0f) → (%.0f,%.0f)",
           best.contentOffset.x, best.contentOffset.y, targetX, nextY);
     [best setContentOffset:CGPointMake(targetX, nextY) animated:YES];
+
+    // 16:10 IDA 实锤(划走后下一间清屏的根因):抖音直播翻页有一套自定义生命周期回调
+    // innerFeedWillEndDragging:withVelocity:targetContentOffset: / innerFeedDidEndDecelerating:,
+    // 由用户拖拽驱动;新房间控件的显示挂在 innerFeedDidEndDecelerating: 上。
+    // setContentOffset:animated: 只会触发 UIScrollView 标准 delegate 回调,
+    // innerFeed 系列永远不来 → 新房间交互层(danmaku/评论/右排图标)停在隐藏态 = 清屏。
+    // 补救:动画结束后,按官方会触发的顺序手动补发标准结束回调 + innerFeed 结束回调。
+    __weak UIScrollView *pager = best;
+    __weak id dlg = best.delegate;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIScrollView *sv = pager;
+        if (!sv) return;
+        id delegate = dlg;
+        SEL scrollAnim = NSSelectorFromString(@"scrollViewDidEndScrollingAnimation:");
+        SEL didDecel = NSSelectorFromString(@"scrollViewDidEndDecelerating:");
+        SEL innerDecel = NSSelectorFromString(@"innerFeedDidEndDecelerating:");
+        FuLog(@"切台容器:%@ · 代理:%@",
+              NSStringFromClass([sv class]),
+              delegate ? NSStringFromClass([delegate class]) : @"nil");
+        void (*send)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
+        if (delegate && [delegate respondsToSelector:scrollAnim]) {
+            send(delegate, scrollAnim, sv);
+        }
+        if (delegate && [delegate respondsToSelector:didDecel]) {
+            send(delegate, didDecel, sv);
+        }
+        if ([sv respondsToSelector:innerDecel]) {
+            send(sv, innerDecel, sv);
+        }
+        if (delegate && [delegate respondsToSelector:innerDecel]) {
+            send(delegate, innerDecel, sv);
+        }
+    });
     return YES;
 }
 

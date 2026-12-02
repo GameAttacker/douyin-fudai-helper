@@ -72,7 +72,8 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 @property (strong, nonatomic) NSDate *panelDelayUntil;  // 评论输入面板收起前禁止打开福袋面板(防「取消」/toggle 互相误关)
 @property (assign, nonatomic) BOOL clearedWakeDone;     // 本房是否已做过清屏唤醒(避免反复点画面)
 
-@property (strong, nonatomic) NSDate *drawWaitUntil;   // 开奖后等待截止
+@property (strong, nonatomic) NSDate *drawWaitUntil;   // 开奖后等待截止(阶段B) / 等开奖安全网(阶段A)
+@property (assign, nonatomic) BOOL awaitingDraw;       // YES=阶段A等开奖(倒计时读官方实时) NO=阶段B开奖后等待
 @property (strong, nonatomic) NSDate *joinedAt;        // 本轮参与成功时刻(防参与后立刻误判新福袋)
 @property (assign, nonatomic) BOOL popupDismissed;     // 开奖结果弹窗是否已确认关闭(成功打标记,不再每拍烧线程)
 @property (assign, nonatomic) BOOL drawReported;
@@ -252,6 +253,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     self.joinedAt = nil;
     self.popupDismissed = NO;
     self.drawWaitUntil = nil;
+    self.awaitingDraw = NO;
     self.drawReported = NO;
     self.wonThisRoom = NO;
     self.diamondHandledInRoom = NO;
@@ -270,6 +272,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     self.bagSeen = NO;
     self.roundHandled = NO;
     self.drawWaitUntil = nil;
+    self.awaitingDraw = NO;
     self.swipeRetry = 0;
 }
 
@@ -432,6 +435,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
             self.panelDelayUntil = nil;
             self.joinedAt = nil;
             self.drawWaitUntil = nil;
+            self.awaitingDraw = NO;
             self.drawReported = NO;
             [FudaiScan resetLotteryOpenAttempts];   // 新一轮清面板直调计数
             FuLogKey(@"发现福袋(第 %ld 轮)", (long)self.bagRound);
@@ -678,9 +682,11 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 #pragma mark - 开奖监控(需求 8)
 
 - (void)beginDrawWait {
-    NSInteger wait = [FudaiConfig shared].drawWaitSec;
-    if (wait < 10) wait = 10;
-    self.drawWaitUntil = [[NSDate date] dateByAddingTimeInterval:wait];
+    // 16:10 IDA+需求重定义:「开奖后等待(秒)」是开奖结果出来后找第二个福袋的时间窗,
+    // 不再拿来当"等开奖"时长。阶段A(等开奖)倒计时读官方实时剩余(getCurrentLotteryRemainTime),
+    // 以数据模型 realDrawTime/福袋消失为开奖信号;drawWaitUntil 此时只作安全网。
+    self.drawWaitUntil = [[NSDate date] dateByAddingTimeInterval:620.0]; // 比只抢500s上限多2分钟的兜底
+    self.awaitingDraw = YES;
     self.drawReported = NO;
     self.stage = FuV2StageDrawWait;
 }
@@ -702,7 +708,56 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         }];
     }
 
-    // 开奖结果判定(视图树扫描只做一次)
+    // ===== 阶段A:等开奖(倒计时读官方实时剩余,不再用 60s 参数硬等) =====
+    if (self.awaitingDraw) {
+        if (!drawn) {
+            NSInteger remain = [snap[@"remain"] integerValue];
+            if (remain > 0) {
+                [self logOnce:[NSString stringWithFormat:@"等开奖(官方倒计时 %lds)", (long)remain]];
+            } else {
+                [self logOnce:@"等开奖(倒计时暂未读到,继续等待)"];
+            }
+            // 安全网:等开奖最多 620s,超时强制划走(数据模型卡死兜底)
+            if (self.drawWaitUntil && [[NSDate date] timeIntervalSinceDate:self.drawWaitUntil] >= 0) {
+                FuLog(@"等开奖超过 620s 仍未开奖,放弃本房");
+                self.awaitingDraw = NO;
+                self.drawWaitUntil = nil;
+                [self swipeAway:@"等开奖超时"];
+            }
+            return;
+        }
+        // 开奖信号到了 → 报结果,进入阶段B:开奖后等待 drawWaitSec 找第二个福袋
+        self.awaitingDraw = NO;
+        self.drawWaitUntil = nil;
+        if (self.roundJoined && !self.drawReported) {
+            self.drawReported = YES;
+            if (!self.wonThisRoom && [FudaiScan hasVisibleViewMatching:FuV2WinKeys()]) {
+                self.wonThisRoom = YES;
+                [[FudaiConfig shared] bumpWin];
+                FuLogKey(@"中奖!");
+            }
+            FuLogKey(@"开奖结果:%@", self.wonThisRoom ? @"中奖" : @"未中奖");
+        }
+        self.roundJoined = NO;
+        // 开奖后立刻允许下一轮(同房间新福袋)
+        self.roundHandled = NO;
+        self.bagSeen = NO;
+        self.bagGoneSince = nil;
+        NSInteger wait = [FudaiConfig shared].drawWaitSec;
+        if (wait < 10) wait = 10;
+        self.drawWaitUntil = [[NSDate date] dateByAddingTimeInterval:wait];
+        // 弹窗可能比数据模型晚到:再强制补关一次(成功则打标记停)
+        __weak typeof(self) weak = self;
+        [FudaiScan dismissLotteryResultPopupForce:^(BOOL clicked) {
+            if (clicked) weak.popupDismissed = YES;
+        }];
+        FuLogKey(@"开奖后等待 %lds,找下一个福袋", (long)wait);
+        [self checkDrawWaitNewRound];
+        return;
+    }
+
+    // ===== 阶段B:开奖后等待期(原逻辑) =====
+    // 开奖结果判定补报(从阶段B才进来的边界情况)
     if (drawn && !self.drawReported && self.roundJoined) {
         self.drawReported = YES;
         if (!self.wonThisRoom && [FudaiScan hasVisibleViewMatching:FuV2WinKeys()]) {
@@ -712,17 +767,9 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         }
         FuLogKey(@"开奖结果:%@", self.wonThisRoom ? @"中奖" : @"未中奖");
         self.roundJoined = NO;
-        // 开奖后立刻允许下一轮(同房间新福袋)
         self.roundHandled = NO;
         self.bagSeen = NO;
         self.bagGoneSince = nil;
-        // 弹窗可能比数据模型晚到:再强制补关一次(成功则打标记停),随后主动复查一轮
-        __weak typeof(self) weak = self;
-        [FudaiScan dismissLotteryResultPopupForce:^(BOOL clicked) {
-            if (clicked) weak.popupDismissed = YES;
-        }];
-        [self checkDrawWaitNewRound];
-        return;
     }
 
     // 等待期内发现新福袋 → 回到扫描/分析。切了阶段就必须 return,
@@ -739,7 +786,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         [self swipeAway:[NSString stringWithFormat:@"开奖后等待 %lds 到期,无新福袋",
                          (long)[FudaiConfig shared].drawWaitSec]];
     } else {
-        [self logOnce:[NSString stringWithFormat:@"开奖等待中(剩 %.0fs)",
+        [self logOnce:[NSString stringWithFormat:@"开奖后等待(剩 %.0fs)",
                        [self.drawWaitUntil timeIntervalSinceDate:[NSDate date]]]];
     }
 }
@@ -765,6 +812,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         if (!sameBag && !thisRoundOrdered) {
             FuLogKey(@"开奖等待期发现新福袋,立即参与");
             self.drawWaitUntil = nil;
+            self.awaitingDraw = NO;
             self.roundHandled = NO;
             self.roundJoined = NO;
             self.joinedAt = nil;
@@ -818,9 +866,15 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     [lines addObject:[NSString stringWithFormat:@"当前:%@  阶段:%@", [self stateSummary], FuV2StageName(self.stage)]];
     [lines addObject:[NSString stringWithFormat:@"巡逻模式:%@  仅检测开关:%d  ← 两者任一为「仅检测」都只观测不参与",
                       FuPatrolModeName(cfg.patrolMode), cfg.detectOnly]];
+    NSInteger diagRemain = [FudaiScan v2LotterySnapshot][@"remain"] ? [[FudaiScan v2LotterySnapshot][@"remain"] integerValue] : -1;
+    NSString *waitDesc = @"无";
+    if (self.awaitingDraw && self.stage == FuV2StageDrawWait) {
+        waitDesc = diagRemain > 0 ? [NSString stringWithFormat:@"等开奖 %lds", (long)diagRemain] : @"等开奖(倒计时未知)";
+    } else if (self.drawWaitUntil) {
+        waitDesc = [NSString stringWithFormat:@"%.0fs", [self.drawWaitUntil timeIntervalSinceDate:[NSDate date]]];
+    }
     [lines addObject:[NSString stringWithFormat:@"房间:第 %ld 轮 · 本房参与 %ld 次 · 开奖等待 %@",
-                      (long)self.bagRound, (long)self.joinedInRoom,
-                      self.drawWaitUntil ? [NSString stringWithFormat:@"%.0fs", [self.drawWaitUntil timeIntervalSinceDate:[NSDate date]]] : @"无"]];
+                      (long)self.bagRound, (long)self.joinedInRoom, waitDesc]];
     [lines addObject:@"-- 开关 --"];
     [lines addObject:[NSString stringWithFormat:@"主开关:%d 仅检测开关:%d 口令:%d 关注:%d 分享:%d 粉丝团:%d 花钻:%d 钻石红包:%d 秒抢:%d 静默:%d",
                       cfg.master, cfg.detectOnly, cfg.codeCommentAuto, cfg.autoFollow, cfg.autoShare,
