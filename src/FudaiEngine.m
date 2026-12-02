@@ -46,6 +46,8 @@ static NSString *FuV2StageName(FuV2Stage stage) {
 
 static NSArray *FuV2BagKeys(void) { return @[@"福袋", @"金福袋", @"超级福袋"]; }
 static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @"已中奖", @"中奖啦", @"恭喜你抽中"]; }
+// 直播间已结束(下播)的可见文本特征:等待/参与都没意义,立即划走
+static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场直播更精彩", @"开播通知我"]; }
 
 @interface FudaiEngine ()
 @property (assign, nonatomic) BOOL running;
@@ -81,6 +83,8 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 @property (assign, nonatomic) BOOL popupDismissed;     // 开奖结果弹窗是否已确认关闭(成功打标记,不再每拍烧线程)
 @property (assign, nonatomic) BOOL drawReported;
 @property (assign, nonatomic) BOOL wonThisRoom;
+@property (strong, nonatomic) NSDate *lastCountdownLogAt; // 倒计时类日志 10s 节流(等开奖/开奖后等待)
+@property (assign, nonatomic) NSInteger lastWaitRemain;   // 阶段A上一拍剩余秒数(检测倒计时回跳=新福袋兜底)
 
 @property (assign, nonatomic) NSInteger swipeRetry;
 @property (strong, nonatomic) NSDate *swipeStartedAt;
@@ -715,12 +719,23 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     self.drawWaitUntil = [[NSDate date] dateByAddingTimeInterval:620.0]; // 比只抢500s上限多2分钟的兜底
     self.awaitingDraw = YES;
     self.drawReported = NO;
+    self.lastWaitRemain = 0;    // 清倒计时回跳检测基准
     self.stage = FuV2StageDrawWait;
 }
 
 - (void)stepDrawWait {
     NSDictionary *snap = [FudaiScan v2LotterySnapshot];
     BOOL drawn = [snap[@"drawn"] boolValue] || ![snap[@"hasModel"] boolValue];
+
+    // 下播检测:直播间已结束时任何等待都没有意义,立即划走。
+    // 16:46 实测下播后诊断面板仍停在「开奖等待」倒计时,一直占着当前房间。
+    if ([FudaiScan hasVisibleViewMatching:FuV2LiveEndedKeys()]) {
+        FuLogKey(@"直播间已下播,结束等待换下一间");
+        self.awaitingDraw = NO;
+        self.drawWaitUntil = nil;
+        [self swipeAway:@"直播间已下播"];
+        return;
+    }
 
     // 静默等待期:弹窗往往比数据模型的开奖状态晚到几秒~十几秒。
     // 旧逻辑 drawReported 一置位就不再关窗,弹窗从此无人处理、一直挡着(实测 bug)。
@@ -737,12 +752,33 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 
     // ===== 阶段A:等开奖(倒计时读官方实时剩余,不再用 60s 参数硬等) =====
     if (self.awaitingDraw) {
-        if (!drawn) {
-            NSInteger remain = [snap[@"remain"] integerValue];
-            if (remain > 0) {
-                [self logOnce:[NSString stringWithFormat:@"等开奖(官方倒计时 %lds)", (long)remain]];
+        // 主播开奖后常立刻开第二波:数据模型直接切到新福袋,realDrawTime 可能永不置位
+        // (16:46 实测在阶段A空等 2.7 分钟,第二波福袋只倒计时不参与)。
+        // 签名/期号变了就立即切去参与(切前会补报上一轮结果+补关弹窗)。
+        if ([self checkDrawWaitNewRound]) return;
+
+        NSInteger remainNow = [snap[@"remain"] integerValue];
+        // 兜底:期号/签名识别不到时(字段名不匹配),倒计时「大幅回跳」是新福袋的铁证——
+        // 同一福袋的官方实时倒计时只减不增,回跳 30s 以上必然是换了个福袋。
+        if (remainNow > 0 && self.lastWaitRemain > 0 && remainNow > self.lastWaitRemain + 30) {
+            FuLogKey(@"等开奖:倒计时 %lds → %lds 大幅回跳,判定为第二波福袋",
+                     (long)self.lastWaitRemain, (long)remainNow);
+            self.roundSignature = nil;   // 强制 checkDrawWaitNewRound 走「签名变了」分支
+            self.lastWaitRemain = 0;
+            if ([self checkDrawWaitNewRound]) return;
+        }
+        if (remainNow > 0) self.lastWaitRemain = remainNow;
+
+        // 开奖信号:快照 drawn,或 8s 内出现过 JSB 开奖事件(get_result_extra_info)。
+        // 事件必须叠加「倒计时已归零/读不到」门槛:用户手动翻开奖面板也会拉一次结果,
+        // 单靠事件会把没开完奖的房间提前送进阶段B划走。
+        BOOL drawFired = drawn || ([FudaiScan drawEventRecently:8.0] && remainNow <= 3);
+        if (!drawFired) {
+            if (remainNow > 0) {
+                [self logCountdown:[NSString stringWithFormat:@"等开奖(官方倒计时 %lds)", (long)remainNow]
+                            remain:remainNow];
             } else {
-                [self logOnce:@"等开奖(倒计时暂未读到,继续等待)"];
+                [self logCountdown:@"等开奖(倒计时暂未读到,继续等待)" remain:999];
             }
             // 安全网:等开奖最多 620s,超时强制划走(数据模型卡死兜底)
             if (self.drawWaitUntil && [[NSDate date] timeIntervalSinceDate:self.drawWaitUntil] >= 0) {
@@ -813,8 +849,9 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         [self swipeAway:[NSString stringWithFormat:@"开奖后等待 %lds 到期,无新福袋",
                          (long)[FudaiConfig shared].drawWaitSec]];
     } else {
-        [self logOnce:[NSString stringWithFormat:@"开奖后等待(剩 %.0fs)",
-                       [self.drawWaitUntil timeIntervalSinceDate:[NSDate date]]]];
+        NSInteger remainB = (NSInteger)[self.drawWaitUntil timeIntervalSinceDate:[NSDate date]];
+        [self logCountdown:[NSString stringWithFormat:@"开奖后等待(剩 %lds)", (long)remainB]
+                    remain:remainB];
     }
 }
 
@@ -837,7 +874,22 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         // 不是新福袋。必须满足「签名变了」且「不是本轮已参与态」才认新轮。
         BOOL thisRoundOrdered = [snap[@"ordered"] integerValue] == 1;
         if (!sameBag && !thisRoundOrdered) {
+            // 上一轮若参与过还没报结果,先补报再切(16:46 实测切走后弹窗无人关、结果丢失)
+            if (self.roundJoined && !self.drawReported) {
+                self.drawReported = YES;
+                if (!self.wonThisRoom && [FudaiScan hasVisibleViewMatching:FuV2WinKeys()]) {
+                    self.wonThisRoom = YES;
+                    [[FudaiConfig shared] bumpWin];
+                    FuLogKey(@"中奖!");
+                }
+                FuLogKey(@"开奖结果:%@", self.wonThisRoom ? @"中奖" : @"未中奖");
+            }
             FuLogKey(@"开奖等待期发现新福袋,立即参与");
+            // 结果弹窗若还开着会挡住新福袋参与,立即补关一次
+            __weak typeof(self) weak = self;
+            [FudaiScan dismissLotteryResultPopupForce:^(BOOL clicked) {
+                if (clicked) weak.popupDismissed = YES;
+            }];
             self.drawWaitUntil = nil;
             self.awaitingDraw = NO;
             self.roundHandled = NO;
@@ -861,9 +913,10 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 // 否则倒计时一走签名就变,会被误判成新福袋而错误重启/划走。
 - (NSString *)bagSignature:(NSDictionary *)snap {
     // 绝不含 ordered:参与后它从 0→1,签名一变就把当前福袋误判成新福袋。
-    // 只用「条件文本 + 口令文本」这类真正区分不同福袋的稳定字段。
-    return [NSString stringWithFormat:@"%@|%@",
-            snap[@"conditionText"] ?: @"", snap[@"codeText"] ?: @""];
+    // 只用「期号 + 条件文本 + 口令文本」这类真正区分不同福袋的稳定字段。
+    // lotteryId:同房第二波福袋常与第一波口令/条件一模一样,没有期号区分不了。
+    return [NSString stringWithFormat:@"%@|%@|%@",
+            snap[@"lotteryId"] ?: @"", snap[@"conditionText"] ?: @"", snap[@"codeText"] ?: @""];
 }
 
 #pragma mark - 日志与对外文本
@@ -871,6 +924,16 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 - (void)logOnce:(NSString *)text {
     if (!text.length || [text isEqualToString:self.lastLogSig]) return;
     self.lastLogSig = text;
+    FuLog(@"%@", text);
+}
+
+// 倒计时类日志节流:等开奖/开奖后等待每 2s 一拍都输出会刷屏(16:46 实测 50+ 行),
+// 按 10s 间隔输出,开奖临界(剩 <=10s)恢复逐拍输出便于观察。
+- (void)logCountdown:(NSString *)text remain:(NSInteger)remain {
+    NSDate *now = [NSDate date];
+    if (remain > 10 && self.lastCountdownLogAt &&
+        [now timeIntervalSinceDate:self.lastCountdownLogAt] < 10.0) return;
+    self.lastCountdownLogAt = now;
     FuLog(@"%@", text);
 }
 

@@ -75,6 +75,13 @@
         id refresh = [param valueForKey:@"refreshEnable"];
         FuLog(@"[JSB观察] LotteryAction type=%@ lotteryId=%@ refresh=%@(手动参与时记下 type 值)",
               type, lid, refresh);
+        // get_result_extra_info 是开奖结果拉取事件:16:46/15:39 两次实测都精确出现在
+        // 开奖时刻。官方开奖后 realDrawTime 不一定置位(16:46 实测快照 drawn 恒 NO,
+        // 引擎在阶段A空等 2.7 分钟,第二波福袋只倒计时不参与),以此事件作权威开奖信号。
+        if ([type isKindOfClass:[NSString class]] &&
+            [(NSString *)type isEqualToString:@"get_result_extra_info"]) {
+            [FudaiScan noteDrawEvent];
+        }
     } @catch (NSException *e) {
         FuLog(@"[JSB观察] 参数读取失败:%@", e.name);
     }

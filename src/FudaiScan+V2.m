@@ -200,6 +200,29 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
     NSNumber *ordered = hasModel ? [FudaiScan lotteryUserHasOrdered] : nil;
     snap[@"ordered"] = ordered ?: @(-1);
 
+    // 福袋期号(lotteryId):同房间的第二波福袋常与第一波口令/条件完全相同,
+    // 签名只含文本会把新一期误判成「同一个福袋」而不参与。期号是唯一区分依据。
+    // 16:46 实测 JSB param 里就有 lotteryId(7714622950435261193),数据模型同名字段可读。
+    NSString *lid = @"";
+    if (hasModel) {
+        @try {
+            id lottery = [frag valueForKeyPath:@"store.currentLottery"];
+            if (lottery) {
+                for (NSString *k in @[@"lotteryId", @"lottery_id", @"chestId", @"itemId"]) {
+                    id v = nil;
+                    @try { v = [lottery valueForKey:k]; } @catch (NSException *e) { }
+                    if ([v isKindOfClass:[NSNumber class]] && [v longLongValue] > 0) {
+                        lid = [(NSNumber *)v stringValue]; break;
+                    }
+                    if ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) {
+                        lid = (NSString *)v; break;
+                    }
+                }
+            }
+        } @catch (NSException *e) { }
+    }
+    snap[@"lotteryId"] = lid;
+
     NSString *codeText = hasModel ? [FudaiScan extractCodeFromLotteryModel] : nil;
     if (!codeText.length) codeText = [FudaiScan extractCodeQuiet:YES];
 

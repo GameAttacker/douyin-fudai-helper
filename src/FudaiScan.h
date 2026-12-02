@@ -95,6 +95,10 @@ extern BOOL FuIsOwnChrome(UIView *view);
 + (BOOL)lotteryHasDrawn;
 /// 开奖摘要(如「中奖名单 12 人」;未开奖返回 nil)
 + (NSString *)lotteryDrawSummary;
+/// 开奖事件打点:Tweak.x 观察 JSB type=get_result_extra_info(开奖时刻精确出现)时调用
++ (void)noteDrawEvent;
+/// 近 windowSec 秒内出现过开奖事件(权威开奖信号,快照 realDrawTime 可能滞后不置位)
++ (BOOL)drawEventRecently:(NSTimeInterval)windowSec;
 /// H5 自动点「知道了」关闭开奖结果弹窗(防弹窗挡住后续福袋参与;3s 节流)
 + (void)dismissLotteryResultPopupViaJS;
 /// 开奖瞬间的强制关闭:0 节流,回调告知是否真的点到(known=YES),供引擎触发新一轮判定

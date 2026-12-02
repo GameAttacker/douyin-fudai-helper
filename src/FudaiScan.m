@@ -214,6 +214,20 @@ static BOOL fuDanmakuInferAllowed = NO;
 // 误判「不在直播间」→ 引擎离开房间 → 开奖等待作废 + 同一福袋重复发口令。
 static NSMutableArray *sLotteryFragments = nil;
 
+// 开奖事件时间戳(Tweak.x hook IESLiveLotteryActionMethodImpl 记录):
+// JSB type=get_result_extra_info 精确出现在开奖时刻,是比数据模型 realDrawTime
+// 更可靠的开奖信号(16:46 实测开奖后 drawn 恒 NO,引擎在阶段A空等 2.7 分钟)。
+static NSDate *sLastDrawEventAt = nil;
+
++ (void)noteDrawEvent {
+    sLastDrawEventAt = [NSDate date];
+}
+
++ (BOOL)drawEventRecently:(NSTimeInterval)windowSec {
+    return sLastDrawEventAt && [[NSDate date] timeIntervalSinceDate:sLastDrawEventAt] < windowSec;
+}
+
+
 + (BOOL)looksLikeLiveRoom {
     // 只要福袋 Fragment 还活着(componentUnmount 会清),就一定还在直播间,
     // 不受 H5 面板全屏/转场对 VC 链探测的干扰。
