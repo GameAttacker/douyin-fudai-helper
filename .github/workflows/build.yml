@@ -70,21 +70,25 @@ jobs:
       - name: Collect artifacts
         run: |
           set -e
+          # make clean 不清 packages/,每次先彻底清空,避免上一次的 deb 残留
+          rm -rf out stage_rootful stage_rootless packages
           mkdir -p out stage_rootful stage_rootless
 
-          # 第一步重打有根包,单独存档
+          # 第一步重打有根包(iponeos-arm),单独存档
           make clean
+          rm -rf packages
           make package FINALPACKAGE=1 DEBUG=0
-          cp -v packages/*.deb "stage_rootful/"
+          cp -v packages/*iphoneos-arm.deb "stage_rootful/"
 
-          # 第二步重打无根包,单独存档
+          # 第二步重打无根包(iphoneos-arm64),单独存档
           make clean
+          rm -rf packages
           make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless DEBUG=0
-          cp -v packages/*.deb "stage_rootless/"
+          cp -v packages/*iphoneos-arm64.deb "stage_rootless/"
 
-          # 统一改名为 有根/无根 两种,便于用户按越狱环境选用
-          cp -v stage_rootful/*.deb  "out/com.zhipu.fudaihelper_v2_${VERSION}_rootful.deb"
-          cp -v stage_rootless/*.deb "out/com.zhipu.fudaihelper_v2_${VERSION}_rootless.deb"
+          # 统一改名为 有根/无根 两种,用明确单文件复制,避免多源 cp 报错
+          cp -v stage_rootful/*iphoneos-arm.deb   "out/com.zhipu.fudaihelper_v2_${VERSION}_rootful.deb"
+          cp -v stage_rootless/*iphoneos-arm64.deb "out/com.zhipu.fudaihelper_v2_${VERSION}_rootless.deb"
 
           ls -la out
           sha256sum out/*.deb
