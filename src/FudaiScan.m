@@ -1976,14 +1976,27 @@ static NSMutableArray *sLotteryFragments = nil;
     return nil;
 }
 
-// 0.7.26:当前福袋距开奖剩余秒数。逆向 LotteryInfo 有 remainTime 字段
-// (protobuf Int64 秒),福袋一出现就能读到,不再需要等 JSB 或解析面板倒计时文本。
+// 15:55 IDA 实锤(倒计时不准的根因):LotteryInfo.remainTime 只是服务器**下发时刻**
+// 的静态快照(protobuf),不走表、不递减,还叠加网络延迟——福袋挂 5 分钟后它还是老值。
+// 官方权威计算是 IESLiveLotteryStore.getCurrentLotteryRemainTime(0x2187b978):
+//   remain_ms = (drawTime - serverCurrentTime)*1000 - 本地流逝*1000,负值钳 0
+// 每次调用实时算,自带本地流逝校正。直调它(毫秒→秒),快照只做兜底。
 + (NSNumber *)lotteryRemainSeconds {
     id fragment = [self currentLotteryFragment];
     if (!fragment) return nil;
     @try {
         id lottery = [fragment valueForKeyPath:@"store.currentLottery"];
         if (!lottery) return nil;
+        // 首选:store 官方实时剩余(毫秒)。lottery 存在时返回 0 = 开奖临界,是真实值。
+        id store = nil;
+        @try { store = [fragment valueForKey:@"store"]; } @catch (NSException *e) { }
+        SEL remainSel = NSSelectorFromString(@"getCurrentLotteryRemainTime");
+        if (store && [store respondsToSelector:remainSel]) {
+            long long ms = ((long long (*)(id, SEL))objc_msgSend)(store, remainSel);
+            if (ms <= 0) return @0;
+            return @(ms / 1000);
+        }
+        // 兜底1:remainTime 快照(仅 store 方法不可用时,值可能偏大,注释已说明)
         id remain = [lottery valueForKey:@"remainTime"];
         if ([remain isKindOfClass:[NSNumber class]] && [remain longLongValue] > 0) {
             long long v = [remain longLongValue];
@@ -1991,7 +2004,7 @@ static NSMutableArray *sLotteryFragments = nil;
             if (v > 86400) v /= 1000;
             return @(v);
         }
-        // 兜底:drawTime(Unix 秒时间戳)- 当前时间
+        // 兜底2:drawTime(Unix 秒时间戳)- 当前时间(含服务器时差,仅兜底)
         id draw = [lottery valueForKey:@"drawTime"];
         if ([draw isKindOfClass:[NSNumber class]] && [draw longLongValue] > 0) {
             long long diff = [draw longLongValue] - (long long)[NSDate date].timeIntervalSince1970;

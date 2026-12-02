@@ -88,7 +88,8 @@ extern BOOL FuIsOwnChrome(UIView *view);
 
 /// 参与状态直读:candidateState 原始值(nil=未知;逆向参考:==3 为候选/已参与态)
 + (NSNumber *)lotteryCandidateState;
-/// 当前福袋距开奖剩余秒数(数据模型 remainTime;nil=字段未就绪)
+/// 当前福袋距开奖剩余秒数。优先直调 Store.getCurrentLotteryRemainTime(官方实时算,
+/// 自带本地流逝校正);兜底 remainTime 快照(服务器下发时静态值,可能偏大)。
 + (NSNumber *)lotteryRemainSeconds;
 /// 本福袋是否已开奖(realDrawTime 出现或 status 进入开奖态)
 + (BOOL)lotteryHasDrawn;
