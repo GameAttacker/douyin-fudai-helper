@@ -1659,10 +1659,11 @@ static NSMutableArray *sLotteryFragments = nil;
     id fragment = [self currentLotteryFragment];
     if (!fragment) return NO;
     @try {
-        // 0.7.23 关键修正:0.7.22 日志显示 lotteryPannelViewShowing 在面板打开时
-        // 不置位(直调 3 次后「跳过直调」日志一次没出现)。真正持有面板控制器的是
-        // Fragment 的 hybridLotteryPanel 属性(IESHYControllerProtocol,H5 面板)。
-        // 非 nil 还要验证其 view 挂在 window 上,防关闭后引用残留导致误判。
+        // hybridLotteryPanel 是 H5 面板控制器,Fragment 一初始化就创建,但它的 view
+        // 是懒加载的——面板没打开时 hv 还是 nil。旧逻辑 `if (!hv || hv.window) return YES`
+        // 把「拿不到 view」当成已展开,导致 v2OpenLotteryPanel 永远跳过点开面板,
+        // JS 只能在礼物/签到面板的 WebView 里空找「参与福袋」(12:58 实测卡 2 分钟)。
+        // 只有 view 真正挂到 window 才算展开。
         id hybrid = nil;
         @try { hybrid = [fragment valueForKey:@"hybridLotteryPanel"]; } @catch (NSException *e) { }
         if (hybrid) {
@@ -1672,13 +1673,11 @@ static NSMutableArray *sLotteryFragments = nil;
                     hv = [hybrid performSelector:@selector(view)];
                 }
             } @catch (NSException *e) { }
-            if (!hv || hv.window) return YES;   // 拿不到 view 就保守认为展开
-        }
-        NSString *flags[2] = { @"lotteryPannelViewShowing", @"lotteryActivityIsShowing" };
-        for (NSUInteger i = 0; i < 2; i++) {
-            id v = nil;
-            @try { v = [fragment valueForKey:flags[i]]; } @catch (NSException *e) { }
-            if ([v isKindOfClass:[NSNumber class]] && [v boolValue]) return YES;
+            if (hv && hv.window && !hv.hidden) return YES;   // view 真正上屏才算展开
+            // hybrid 在但 view 没上屏 = 面板尚未展开,返回 NO 让引擎去点开。
+            // 不再用 lotteryPannelViewShowing 兜底:0.7.22 已证实它在展开时不置位,
+            // 而关闭后又常残留 YES,用它兜底只会把「没展开」误判成「已展开」。
+            return NO;
         }
     } @catch (NSException *e) { }
     return NO;
@@ -1691,20 +1690,26 @@ static NSMutableArray *sLotteryFragments = nil;
 // (0.7.21 实测:3 次直调 = 开→关→开,面板永远关着,参与按钮永远碰不上)。
 // 直调前必须先读 lotteryPannelViewShowing,已开就跳过。
 + (BOOL)invokeFragmentLotteryItemClick {
+    NSDate *now = [NSDate date];
     if ([self lotteryPanelShowing]) {
         static NSDate *lastSkipLog = nil;
-        NSDate *now = [NSDate date];
         if (!lastSkipLog || [now timeIntervalSinceDate:lastSkipLog] > 5.0) {
             lastSkipLog = now;
             FuLog(@"福袋面板已展开,跳过 lotteryItemClick 直调(防开关切换)");
         }
         return NO;
     }
+    // lotteryItemClick 是【开/关切换】。面板展开有异步延迟(hybrid.view 上屏需要时间),
+    // 若每 0.24s 一拍都直调,会在面板打开后、lotteryPanelShowing 追上前再调一次,
+    // 把刚打开的面板关掉(实测 0.7.21 开→关→开)。加 1.5s 冷却:直调后给 H5 加载留时间。
+    static NSDate *lastToggleAt = nil;
+    if (lastToggleAt && [now timeIntervalSinceDate:lastToggleAt] < 1.5) return NO;
     id fragment = [self currentLotteryFragment];
     if (!fragment) return NO;
     SEL sel = NSSelectorFromString(@"lotteryItemClick");
     if (![fragment respondsToSelector:sel]) return NO;
     @try {
+        lastToggleAt = now;
         ((void (*)(id, SEL))objc_msgSend)(fragment, sel);
         FuLog(@"已直调 Fragment.lotteryItemClick 打开福袋面板");
         return YES;

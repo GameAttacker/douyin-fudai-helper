@@ -70,6 +70,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 @property (assign, nonatomic) BOOL clearedWakeDone;     // 本房是否已做过清屏唤醒(避免反复点画面)
 
 @property (strong, nonatomic) NSDate *drawWaitUntil;   // 开奖后等待截止
+@property (strong, nonatomic) NSDate *joinedAt;        // 本轮参与成功时刻(防参与后立刻误判新福袋)
 @property (assign, nonatomic) BOOL drawReported;
 @property (assign, nonatomic) BOOL wonThisRoom;
 
@@ -240,6 +241,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     self.codeJoinTriggered = NO;
     self.clearedWakeDone = NO;
     [FudaiScan resetJoinClicked];   // 新房间清掉上一房的 H5 参与点击标记
+    self.joinedAt = nil;
     self.drawWaitUntil = nil;
     self.drawReported = NO;
     self.wonThisRoom = NO;
@@ -379,6 +381,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
             self.sentCode = nil;
             self.dataReadySince = nil;
             self.codeJoinTriggered = NO;
+            self.joinedAt = nil;
             self.drawWaitUntil = nil;
             self.drawReported = NO;
             FuLogKey(@"发现福袋(第 %ld 轮)", (long)self.bagRound);
@@ -587,6 +590,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
                      self.codeJoinTriggered ? @"(口令完成后直触)" : @"");
             self.roundJoined = YES;
             self.roundHandled = YES;
+            self.joinedAt = [NSDate date];   // 参与成功后短时间内不认「新福袋」(数据模型 ordered 滞后)
             [cfg bumpJoin];
             self.joinedInRoom += 1;
             [self beginDrawWait];
@@ -663,6 +667,11 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 // 返回 YES 表示已切到新福袋阶段,调用方必须立即 return,不能再执行开奖等待的划走逻辑。
 - (BOOL)checkDrawWaitNewRound {
     if (self.stage != FuV2StageDrawWait) return NO;
+    // 参与成功后 10s 内不认新福袋:刚参与完数据模型的 ordered/drawn 还在异步刷新,
+    // 旧逻辑靠 ordered 判断,一旦快照滞后就把「当前这个福袋」误判成新福袋,
+    // 导致重复发口令、重复参与(12:58 日志 13:02:27→13:02:31 参与了 3 次)。
+    // 同房间第二个福袋不可能 10s 内就开完并出现,用时间锁挡住这段混乱期。
+    if (self.joinedAt && [[NSDate date] timeIntervalSinceDate:self.joinedAt] < 10.0) return NO;
     NSDictionary *snap = [FudaiScan v2LotterySnapshot];
     if ([snap[@"hasModel"] boolValue] && ![snap[@"drawn"] boolValue]) {
         // 签名绝不能含 remain(剩余秒数每拍递减)——否则同一福袋下一拍签名必变,
@@ -677,6 +686,7 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
             self.drawWaitUntil = nil;
             self.roundHandled = NO;
             self.roundJoined = NO;
+            self.joinedAt = nil;
             self.roundSignature = sig;
             self.actionStep = 0;
             self.sentCode = nil;
@@ -692,8 +702,10 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 // 福袋稳定签名:用于识别「是不是同一个福袋」。绝不含 remain/drawn 等每拍变化的字段,
 // 否则倒计时一走签名就变,会被误判成新福袋而错误重启/划走。
 - (NSString *)bagSignature:(NSDictionary *)snap {
-    return [NSString stringWithFormat:@"%@|%@|%@",
-            snap[@"conditionText"] ?: @"", snap[@"codeText"] ?: @"", snap[@"ordered"] ?: @"-1"];
+    // 绝不含 ordered:参与后它从 0→1,签名一变就把当前福袋误判成新福袋。
+    // 只用「条件文本 + 口令文本」这类真正区分不同福袋的稳定字段。
+    return [NSString stringWithFormat:@"%@|%@",
+            snap[@"conditionText"] ?: @"", snap[@"codeText"] ?: @""];
 }
 
 #pragma mark - 日志与对外文本

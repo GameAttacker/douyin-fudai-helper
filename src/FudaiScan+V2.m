@@ -248,10 +248,18 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
 
 + (BOOL)v2OpenLotteryPanel {
     if ([FudaiScan lotteryPanelShowing]) return YES;
-    if ([FudaiScan invokeFragmentLotteryItemClick]) return YES;
-    UIView *ball = [FudaiScan lotteryFloatingButton];
-    if (ball && [FudaiScan tap:ball]) return YES;
-    return [FudaiScan tapFirstMatching:@[@"福袋", @"抢福袋", @"福袋入口"]];
+    // 面板展开是异步的(hybrid.view 上屏 + H5 加载需要时间)。引擎每 0.24s 一拍,
+    // 若每拍都点浮球/直调,会在面板渲染完成前反复 toggle,把刚打开的面板又关掉。
+    // 统一节流 1.5s:发起一次打开动作后,给面板足够时间渲染,再由 lotteryPanelShowing
+    // 判定是否真的展开;展开后 tapJoinButtonViaJS 才会注入 JS 点「参与福袋」。
+    static NSDate *lastOpenAt = nil;
+    NSDate *now = [NSDate date];
+    if (lastOpenAt && [now timeIntervalSinceDate:lastOpenAt] < 1.5) return NO;
+    lastOpenAt = now;
+    // lotteryItemClick 是最可靠的打开入口,且是 toggle 型。无论它这次是否真的发起
+    // (冷却期会返回 NO),都直接返回,不再叠加点浮球/文本——否则两个 toggle 叠加
+    // 会把刚打开的面板又关掉。下一拍(1.5s 后)由 lotteryPanelShowing 确认是否展开。
+    return [FudaiScan invokeFragmentLotteryItemClick];
 }
 
 + (BOOL)v2JoinLottery {
