@@ -65,6 +65,8 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
 @property (copy, nonatomic) NSString *sentCode;        // 本轮已发口令
 @property (assign, nonatomic) NSInteger actionStep;    // 参与动作分步推进
 @property (strong, nonatomic) NSDate *lastActionAt;
+@property (strong, nonatomic) NSDate *dataReadySince;  // 福袋数据首次就绪时刻(等 remain/条件填齐)
+@property (assign, nonatomic) BOOL codeJoinTriggered;   // 本轮口令成功后是否已直触参与
 
 @property (strong, nonatomic) NSDate *drawWaitUntil;   // 开奖后等待截止
 @property (assign, nonatomic) BOOL drawReported;
@@ -231,6 +233,8 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     self.roundSignature = nil;
     self.sentCode = nil;
     self.actionStep = 0;
+    self.dataReadySince = nil;
+    self.codeJoinTriggered = NO;
     self.drawWaitUntil = nil;
     self.drawReported = NO;
     self.wonThisRoom = NO;
@@ -369,6 +373,8 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
             self.roundSignature = sig;
             self.actionStep = 0;
             self.sentCode = nil;
+            self.dataReadySince = nil;
+            self.codeJoinTriggered = NO;
             self.drawWaitUntil = nil;
             self.drawReported = NO;
             FuLogKey(@"发现福袋(第 %ld 轮)", (long)self.bagRound);
@@ -391,10 +397,13 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         return;
     }
 
-    // 进房后给 bagWaitSec 宽限,超时无福袋划走
+    // 进房后先给 bagDetectDelaySec 让福袋浮标/数据模型渲染,再叠加 bagWaitSec 宽限。
+    // 日志实证:Fragment 11:20:11 已登记,但旧逻辑 11:20:16(满8s)就划走,此时福袋其实还没就绪。
     NSTimeInterval stayed = [[NSDate date] timeIntervalSinceDate:self.roomEnteredAt];
-    if (stayed >= cfg.bagWaitSec) {
-        [self swipeAway:@"进房宽限期内未发现福袋"];
+    NSTimeInterval grace = cfg.bagDetectDelaySec + cfg.bagWaitSec;
+    if (stayed >= grace) {
+        [self swipeAway:[NSString stringWithFormat:@"进房等 %lds+宽限 %lds 内未发现福袋",
+                         (long)cfg.bagDetectDelaySec, (long)cfg.bagWaitSec]];
     }
 }
 
@@ -407,6 +416,30 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
         return;
     }
     FudaiConfig *cfg = [FudaiConfig shared];
+
+    // 数据就绪闸门(本次实测根因):Fragment 已登记但 store 还在异步加载,
+    // 快照会是 剩余=-1/口令=0/条件全空。旧逻辑把它误判成「无条件福袋」直接进参与,
+    // 于是一路盲点参与按钮;几秒后数据才到(日志里 11:20:47 才读出「单四质量局」口令),
+    // 但引擎已不会回头发口令。这里等数据填齐再判,超时仍未就绪则划走,绝不盲点。
+    BOOL noData = [snap[@"remain"] integerValue] < 0 &&
+                  ![snap[@"codeText"] length] && ![snap[@"conditionText"] length] &&
+                  ![snap[@"code"] boolValue] && ![snap[@"follow"] boolValue] &&
+                  ![snap[@"share"] boolValue] && ![snap[@"fansClub"] boolValue] &&
+                  ![snap[@"unknown"] boolValue];
+    if (noData && [snap[@"hasModel"] boolValue]) {
+        if (!self.dataReadySince) self.dataReadySince = [NSDate date];
+        NSTimeInterval waited = [[NSDate date] timeIntervalSinceDate:self.dataReadySince];
+        NSTimeInterval maxWait = MAX(cfg.bagDetectDelaySec, 5);
+        if (waited < maxWait) {
+            [self logOnce:@"福袋数据未就绪(剩余/条件未填齐),等待渲染…"];
+            return;
+        }
+        [self logOnce:@"福袋数据等待超时仍未就绪,跳过本房"];
+        [self swipeAway:@"福袋数据长时间未就绪"];
+        return;
+    }
+    self.dataReadySince = nil;
+
     FuLog(@"第 %ld 轮条件:剩余=%@ 口令=%@ 关注=%@ 分享=%@ 粉丝团=%@(等级%@ 需钻%@) 未知=%@",
           (long)self.bagRound, snap[@"remain"], snap[@"code"], snap[@"follow"],
           snap[@"share"], snap[@"fansClub"], snap[@"fansLevel"], snap[@"diamondCost"], snap[@"unknown"]);
@@ -503,9 +536,19 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
                 FuLogKey(@"发送口令:%@", code);
                 __weak typeof(self) weak = self;
                 [FudaiScan injectComment:code completion:^(BOOL ok) {
-                    if (!ok) FuLog(@"评论发送未确认(可能输入框未就绪)");
+                    if (ok) {
+                        // 口令任务完成 → 不再等下一拍(0.24s),立即直触参与,抢时间窗。
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            weak.codeJoinTriggered = YES;
+                            weak.actionStep = 4;
+                            [weak stepParticipate];
+                        });
+                    } else {
+                        FuLog(@"评论发送未确认(可能输入框未就绪),下拍重试参与");
+                    }
                     [weak fireStateChange];
                 }];
+                return;   // 等口令回调再走参与,避免口令没发出去就盲点
             }
         }
         self.actionStep = 4;
@@ -514,7 +557,8 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
     if (self.actionStep == 4) {
         [FudaiScan v2OpenLotteryPanel];
         if ([FudaiScan v2JoinLottery]) {
-            FuLogKey(@"参与福袋(第 %ld 轮)", (long)self.bagRound);
+            FuLogKey(@"参与福袋(第 %ld 轮)%@", (long)self.bagRound,
+                     self.codeJoinTriggered ? @"(口令完成后直触)" : @"");
             self.roundJoined = YES;
             self.roundHandled = YES;
             [cfg bumpJoin];
@@ -625,9 +669,9 @@ static NSArray *FuV2WinKeys(void) { return @[@"恭喜中奖", @"你已中奖", @
                       cfg.autoJoinFansClub, cfg.allowDiamondSpend, cfg.diamondRedpackAuto,
                       cfg.instantGrab, cfg.quietLog]];
     [lines addObject:@"-- 参数 --"];
-    [lines addObject:[NSString stringWithFormat:@"只抢 %lds 内开奖 · 开奖后等 %lds · 宽限 %lds · 切台校验重试 %ld · 花钻上限 %ld",
-                      (long)cfg.maxDrawWaitSec, (long)cfg.drawWaitSec, (long)cfg.bagWaitSec,
-                      (long)cfg.switchVerifyMax, (long)cfg.maxDiamondCost]];
+    [lines addObject:[NSString stringWithFormat:@"只抢 %lds 内开奖 · 开奖后等 %lds · 进房等数据 %lds+宽限 %lds · 切台校验重试 %ld · 花钻上限 %ld",
+                      (long)cfg.maxDrawWaitSec, (long)cfg.drawWaitSec, (long)cfg.bagDetectDelaySec,
+                      (long)cfg.bagWaitSec, (long)cfg.switchVerifyMax, (long)cfg.maxDiamondCost]];
     [lines addObject:[NSString stringWithFormat:@"今日参与 %ld · 中奖 %ld · 巡逻房间 %ld · 红包 %ld",
                       (long)cfg.todayJoin, (long)cfg.todayWin, (long)cfg.patrolRooms, (long)cfg.todayRedpack]];
     [lines addObject:@"-- 类名探测 --"];

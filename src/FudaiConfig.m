@@ -30,6 +30,7 @@ static NSString *const kDetectOnly        = @"detectOnly";
 static NSString *const kPatrolMinSec      = @"patrolMinSec";
 static NSString *const kPatrolMaxSec      = @"patrolMaxSec";
 static NSString *const kBagWaitSec        = @"bagWaitSec";
+static NSString *const kBagDetectDelaySec = @"bagDetectDelaySec";
 static NSString *const kMaxJoinPerRoom    = @"maxJoinPerRoom";
 static NSString *const kDailyJoinLimit    = @"dailyJoinLimit";
 static NSString *const kPatrolRoomTarget  = @"patrolRoomTarget";
@@ -115,6 +116,7 @@ static NSString *FuTodayKey(void) {
         kPatrolMinSec: @15,
         kPatrolMaxSec: @45,
         kBagWaitSec: @8,
+        kBagDetectDelaySec: @3,
         kMaxJoinPerRoom: @3,
         kDailyJoinLimit: @0,
         kPatrolRoomTarget: @8,
@@ -169,6 +171,8 @@ static NSString *FuTodayKey(void) {
     _patrolMinSec = [d integerForKey:kPatrolMinSec];
     _patrolMaxSec = [d integerForKey:kPatrolMaxSec];
     _bagWaitSec = [d integerForKey:kBagWaitSec];
+    // 未设置默认3:进房先等福袋浮标/数据就绪再判定,防"有福袋却没检测到就划走"
+    _bagDetectDelaySec = [d objectForKey:kBagDetectDelaySec] == nil ? 3 : [d integerForKey:kBagDetectDelaySec];
     _maxJoinPerRoom = [d integerForKey:kMaxJoinPerRoom];
     _dailyJoinLimit = [d integerForKey:kDailyJoinLimit];
     _patrolRoomTarget = [d integerForKey:kPatrolRoomTarget];
@@ -188,6 +192,7 @@ static NSString *FuTodayKey(void) {
     if (_patrolMinSec < 5) _patrolMinSec = 5;
     if (_patrolMaxSec < _patrolMinSec) _patrolMaxSec = _patrolMinSec;
     if (_bagWaitSec < 2) _bagWaitSec = 2;
+    if (_bagDetectDelaySec < 0) _bagDetectDelaySec = 0;
     if (_maxJoinPerRoom < 1) _maxJoinPerRoom = 1;
     if (_tapDelayMs < 100) _tapDelayMs = 100;
     if (_maxDiamondCost < 0) _maxDiamondCost = 0;
@@ -221,6 +226,7 @@ static NSString *FuTodayKey(void) {
     [d setInteger:_patrolMinSec forKey:kPatrolMinSec];
     [d setInteger:_patrolMaxSec forKey:kPatrolMaxSec];
     [d setInteger:_bagWaitSec forKey:kBagWaitSec];
+    [d setInteger:_bagDetectDelaySec forKey:kBagDetectDelaySec];
     [d setInteger:_maxJoinPerRoom forKey:kMaxJoinPerRoom];
     [d setInteger:_dailyJoinLimit forKey:kDailyJoinLimit];
     [d setInteger:_patrolRoomTarget forKey:kPatrolRoomTarget];

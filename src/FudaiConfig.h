@@ -78,6 +78,7 @@ extern NSString *FuPatrolModeName(FuPatrolMode mode);
 @property (assign, nonatomic) NSInteger patrolMinSec;     // 无福袋判定下限(秒)
 @property (assign, nonatomic) NSInteger patrolMaxSec;     // 无福袋判定上限(秒)
 @property (assign, nonatomic) NSInteger bagWaitSec;       // 进房后等福袋出现的宽限(秒)
+@property (assign, nonatomic) NSInteger bagDetectDelaySec; // 进房后先等福袋数据/浮标渲染再开始判定的秒数(默认3,0=不等待)
 @property (assign, nonatomic) NSInteger maxJoinPerRoom;   // 单房间最多参与次数
 @property (assign, nonatomic) NSInteger dailyJoinLimit;   // 今日参与上限(0=不限)
 @property (assign, nonatomic) NSInteger patrolRoomTarget; // 巡逻房间目标数(0=不限)

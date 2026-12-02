@@ -580,6 +580,8 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
                                        value:[NSString stringWithFormat:@"%ld", (long)cfg.patrolMinSec] numeric:YES]];
     [stack addArrangedSubview:[self paramRow:@"无福袋判定上限(秒)" key:@"patrolMaxSec"
                                        value:[NSString stringWithFormat:@"%ld", (long)cfg.patrolMaxSec] numeric:YES]];
+    [stack addArrangedSubview:[self paramRow:@"进房等福袋数据(秒)" key:@"bagDetectDelaySec"
+                                       value:[NSString stringWithFormat:@"%ld", (long)cfg.bagDetectDelaySec] numeric:YES]];
     [stack addArrangedSubview:[self paramRow:@"进房等福袋宽限(秒)" key:@"bagWaitSec"
                                        value:[NSString stringWithFormat:@"%ld", (long)cfg.bagWaitSec] numeric:YES]];
     [stack addArrangedSubview:[self paramRow:@"点按后稳定等待(毫秒)" key:@"tapDelayMs"
@@ -910,6 +912,7 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
 
     if ([key isEqualToString:@"patrolMinSec"]) cfg.patrolMinSec = MAX(5, value);
     else if ([key isEqualToString:@"patrolMaxSec"]) cfg.patrolMaxSec = MAX(cfg.patrolMinSec, value);
+    else if ([key isEqualToString:@"bagDetectDelaySec"]) cfg.bagDetectDelaySec = MAX(0, value);
     else if ([key isEqualToString:@"bagWaitSec"]) cfg.bagWaitSec = MAX(2, value);
     else if ([key isEqualToString:@"tapDelayMs"]) cfg.tapDelayMs = MAX(100, value);
     else if ([key isEqualToString:@"maxDrawWaitSec"]) cfg.maxDrawWaitSec = MAX(0, value);
