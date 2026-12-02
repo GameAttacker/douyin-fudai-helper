@@ -20,25 +20,6 @@ static NSArray *FuV2DiamondKeys(void) {
     return @[@"钻石红包", @"钻石福袋", @"免费钻石", @"领钻石", @"钻石宝箱"];
 }
 
-/// 主信息流容器(V2 自持一份,避免依赖 FudaiScan 私有实现)
-static UIScrollView *FuV2FeedScrollView(void) {
-    UIWindow *win = [FudaiScan keyWindow];
-    if (!win) return nil;
-    __block UIScrollView *best = nil;
-    __block CGFloat bestArea = 0;
-    [FudaiScan walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
-        if (![view isKindOfClass:[UIScrollView class]]) return;
-        UIScrollView *sv = (UIScrollView *)view;
-        CGSize s = sv.bounds.size;
-        if (s.width < 200 || s.height < 200) return;
-        if (sv.contentSize.height <= s.height * 1.2) return;
-        if (sv.contentSize.width > s.width * 1.05) return;
-        CGFloat area = s.width * s.height;
-        if (area > bestArea) { bestArea = area; best = sv; }
-    }];
-    return best;
-}
-
 /// 条件文本:官方 description_p / content,兼容少量候选键
 static NSString *FuV2CondText(id cond) {
     if (![cond isKindOfClass:[NSObject class]]) return @"";
