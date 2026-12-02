@@ -12,6 +12,10 @@ static const NSInteger kMaxWalkDepth = 60;
 
 // H5 注入真实点中「参与福袋」的时刻(异步 JS 回调打点),引擎据此确认参与成功。
 static NSDate *sJoinClickedAt = nil;
+// JS 探测最后一次看到福袋面板特征文本的时刻。lotteryPanelShowing 的 hybrid.view
+// 判定在该版本上不可靠(面板真实开着也返回 NO),用 JS 探测结果做 4s 兜底,
+// 防 lotteryItemClick 每 1.5s toggle 一次把面板开了又关(14:33 实测)。
+static NSDate *sPanelSeenAt = nil;
 
 // 本轮 lotteryItemClick(toggle) 直调次数,进房/新一轮清零,防面板反复开关死循环。
 static NSInteger sLotteryOpenAttempts = 0;
@@ -615,7 +619,10 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
     NSDate *now = [NSDate date];
     if (lastTry && [now timeIntervalSinceDate:lastTry] < 2.0) return NO;
     lastTry = now;
-    if (![self lotteryPanelShowing]) return NO;
+    // 注意:不再用 lotteryPanelShowing 做前置挡板——hybrid.view 判定实测不可靠,
+    // 面板开着它也返回 NO,导致 JS 从未注入(14:33 实测参与阶段一条 H5 日志都没有)。
+    // JS 只在 DOM 里命中「参与福袋」才派发事件,空跑一次只是浪费一次 evalJS,不会误点。
+    // 顺带在本 JS 里探测面板特征(body 含「福袋」),给 lotteryPanelShowing 做 4s 兜底。
     NSString *kwJoined = [keywords componentsJoinedByString:@"|"];
     NSString *js = [NSString stringWithFormat:
         @"(function(){"
@@ -632,7 +639,12 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
         "  }"
         " }"
         "}"
-        "if(!best)return 'nf';"
+        "if(!best){"
+        " var b=document.body;"
+        " var bt2=b?((b.innerText||b.textContent||'')):'';"
+        " if(bt2.indexOf('福袋')>=0)return 'panel';"
+        " return 'nf';"
+        "}"
         "var r=best.getBoundingClientRect();"
         "var o={clientX:r.left+r.width/2,clientY:r.top+r.height/2,bubbles:true,cancelable:true,view:window};"
         "var evs=['touchstart','touchend','mousedown','mouseup','click'];"
@@ -648,10 +660,15 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
             // 打标记供引擎确认「参与按钮已真实点中」。Lynx 自绘面板 UI 树候选恒 0,
             // v2JoinLottery 的 UI 兜底永远失败;若不看这个标记,引擎会空转几十秒重试。
             sJoinClickedAt = n2;
+            sPanelSeenAt = n2;
             if (!lastClickedLog || [n2 timeIntervalSinceDate:lastClickedLog] > 8.0) {
                 lastClickedLog = n2;
                 FuLog(@"H5注入:已点击参与按钮「%@」(等待 userHasOrdered 确认)", desc);
             }
+        } else if ([desc isEqualToString:@"panel"]) {
+            // 面板特征可见但没找到参与按钮(可能已参与/渲染中):记时间戳,
+            // lotteryPanelShowing 用它做 4s 兜底,防止面板被误判关闭而 toggle 关掉。
+            sPanelSeenAt = n2;
         } else if (![desc isEqualToString:@"none"]) {
             if (!lastMissLog || [n2 timeIntervalSinceDate:lastMissLog] > 15.0) {
                 lastMissLog = n2;
@@ -669,7 +686,10 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
     return [[NSDate date] timeIntervalSinceDate:sJoinClickedAt] <= 5.0;
 }
 
-+ (void)resetJoinClicked { sJoinClickedAt = nil; }
++ (void)resetJoinClicked {
+    sJoinClickedAt = nil;
+    sPanelSeenAt = nil;   // 新房间清掉上一房的面板特征缓存,防误判「面板已开」
+}
 
 // 清屏画面唤醒:抖音双击/长按会隐藏所有 UI(福袋浮标/评论入口一起消失),
 // 单击视频画面中上部可恢复。只在引擎确认「在直播间、可见文本为空、未发现福袋」
@@ -1515,14 +1535,56 @@ static BOOL sCommentBusy = NO;
 }
 
 // 0.7.19 异步收起评论输入面板:点一次「取消」,0.6s 后复查,仍展开且还有轮次就再点。
-// 每轮之间主线程空闲。关键词去掉「关闭」(此前易误伤弹幕开关等同类文案)。
+// 14:33 实测重大教训:绝不能全窗口搜「取消/收起」——直播间右下角弹幕「收起」按钮
+// 也在视图树里,被误点后弹幕+右侧整排图标(含福袋浮标)全部收起,看起来像"清屏"
+// (但官方清屏有退出按钮,这个没有),点一下屏幕才恢复。
+// 修复:候选必须是输入框所属面板容器(superview 向上 3 层内)的后代,否则一律不点。
 + (void)dismissCommentComposerRemain:(NSInteger)remain done:(void (^)(void))done {
-    if (![self editableViews].count) { if (done) done(); return; }
+    NSArray<UIView *> *edits = [self editableViews];
+    if (!edits.count) { if (done) done(); return; }
+    // 输入面板容器:editable 控件向上最多 3 层的祖先。「取消/收起」按钮一定和
+    // 输入框在同一个 composer 容器里;弹幕「收起」在别的子树,天然被排除。
+    NSMutableArray<UIView *> *panels = [NSMutableArray array];
+    for (UIView *edit in edits) {
+        UIView *panel = edit.superview;
+        for (NSInteger up = 0; panel && up < 3; up++, panel = panel.superview) {
+            if (![panels containsObject:panel]) [panels addObject:panel];
+        }
+    }
     BOOL closed = NO;
     for (UIView *v in [self viewsMatching:@[@"取消", @"收起"] limit:6]) {
+        BOOL inPanel = NO;
+        for (UIView *panel in panels) {
+            if ([v isDescendantOfView:panel]) { inPanel = YES; break; }
+        }
+        if (!inPanel) continue;   // 面板外的「收起」(弹幕收起等)绝不碰
         if ([self tap:v]) { closed = YES; break; }
     }
-    if (!closed) closed = [self tapAccessibilityElementMatching:@[@"取消", @"收起"]];
+    if (!closed) {
+        // 无障碍兜底同样限定在面板容器内,理由同上
+        UIWindow *win = [self keyWindow];
+        __block BOOL a11yHit = NO;
+        for (UIView *panel in panels) {
+            NSArray *elements = panel.accessibilityElements;
+            if (![elements isKindOfClass:[NSArray class]]) continue;
+            for (id el in elements) {
+                if (![el respondsToSelector:@selector(accessibilityLabel)]) continue;
+                NSString *label = [el accessibilityLabel] ?: @"";
+                if ([label rangeOfString:@"取消"].location == NSNotFound &&
+                    [label rangeOfString:@"收起"].location == NSNotFound) continue;
+                if (![el respondsToSelector:@selector(accessibilityFrame)]) continue;
+                CGRect frame = [el accessibilityFrame];
+                if (frame.size.width < 8 || frame.size.height < 8) continue;
+                if ([self tapScreenPoint:CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame))]) {
+                    a11yHit = YES;
+                    break;
+                }
+            }
+            if (a11yHit) break;
+        }
+        (void)win;
+        closed = a11yHit;
+    }
     if (!closed) {
         FuLog(@"提示:未找到收起按钮,评论输入面板请手动点「取消」关闭");
         if (done) done();
@@ -1676,6 +1738,7 @@ static NSMutableArray *sLotteryFragments = nil;
 
 // 面板显示状态直读:Fragment.lotteryPannelViewShowing(YES=福袋面板已展开)
 + (BOOL)lotteryPanelShowing {
+    NSDate *now = [NSDate date];
     id fragment = [self currentLotteryFragment];
     if (!fragment) return NO;
     @try {
@@ -1697,6 +1760,11 @@ static NSMutableArray *sLotteryFragments = nil;
             // hybrid 在但 view 没上屏 = 面板尚未展开,返回 NO 让引擎去点开。
             // 不再用 lotteryPannelViewShowing 兜底:0.7.22 已证实它在展开时不置位,
             // 而关闭后又常残留 YES,用它兜底只会把「没展开」误判成「已展开」。
+            // 14:33 新增兜底:hybrid 判定实测在该版本不可靠(面板开着也 NO),用
+            // JS 探测结果做 4s 缓存——tapJoinButtonViaJS 每 2s 跑一次,DOM 含
+            // 「福袋」特征就记 sPanelSeenAt。4s 内见过特征 = 面板大概率开着,
+            // 直调侧据此跳过 toggle,不再把面板开了又关。
+            if (sPanelSeenAt && [now timeIntervalSinceDate:sPanelSeenAt] < 4.0) return YES;
             return NO;
         }
     } @catch (NSException *e) { }
