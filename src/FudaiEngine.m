@@ -23,7 +23,8 @@
 
 typedef NS_ENUM(NSInteger, FuV2Stage) {
     FuV2StageIdle = 0,          // 非直播间(静默)
-    
+    FuV2StageRoomScan,          // 房间内:找福袋
+
     FuV2StageAnalyze,           // 条件解析中(等待数据就绪)
     FuV2StageParticipate,       // 执行参与动作
     FuV2StageDrawWait,          // 开奖后等待新福袋

@@ -214,6 +214,9 @@ static BOOL fuDanmakuInferAllowed = NO;
 // 误判「不在直播间」→ 引擎离开房间 → 开奖等待作废 + 同一福袋重复发口令。
 static NSMutableArray *sLotteryFragments = nil;
 
+// 最近一次福袋开奖事件时间(drawEventRecently 判定用)
+static NSDate *sLastDrawEventAt = nil;
+
 + (void)noteDrawEvent {
     sLastDrawEventAt = [NSDate date];
 }
