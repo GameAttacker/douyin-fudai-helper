@@ -394,6 +394,82 @@ static BOOL FuHookMethod(Class cls, SEL sel, NSString *prefix, IMP newImp) {
         NSSelectorFromString(@"requestLuckyboxShortTouchApiWithRoomId:"),
         @"fudai_orig", hShort);
 
+    // Store.p_dealWithRedEnvelopResult:now:nativeTimeInterval:(0x22689988) → 领取结果
+    // 处理。16:40 实测:UI 点「抢」弹窗 1s 后自动收起(大概率抢中)但 [领取请求]/
+    // [领取API] 均未命中 → Lynx「抢」的网络请求走了别的路径(可能 JS 侧直发)。
+    // 结果处理是兜底观察点:签名不匹配就只打编码不 hook,防 block IMP 签名错配 crash。
+    SEL dealSel = NSSelectorFromString(
+        @"p_dealWithRedEnvelopResult:now:nativeTimeInterval:");
+    Method dm = class_getInstanceMethod(storeCls, dealSel);
+    if (dm) {
+        const char *enc = method_getTypeEncoding(dm);
+        NSString *encStr = enc ? [NSString stringWithUTF8String:enc] : @"";
+        FuLog(@"[领取结果签名] %@", encStr.length ? encStr : @"?");
+        // 期望 v@:@@q(id,id,long long);编码宽松校验,防签名意外导致 crash
+        if (encStr.length &&
+            [encStr rangeOfString:@"@@"].location != NSNotFound &&
+            [encStr rangeOfString:@"q"].location != NSNotFound) {
+            IMP hDeal = imp_implementationWithBlock(
+                ^(id self, SEL cmd, id result, id now, long long ti) {
+                FuLog(@"[领取结果] result=%@ now=%@ ti=%lld", result, now, ti);
+                ((void (*)(id, SEL, id, id, long long))objc_msgSend)(self,
+                    NSSelectorFromString(
+                        @"fudai_orig_p_dealWithRedEnvelopResult:now:nativeTimeInterval:"),
+                    result, now, ti);
+            });
+            FuHookMethod(storeCls, dealSel, @"fudai_orig", hDeal);
+        }
+    }
+
+    // Store.monitorRushBoxWithStatus:error:box:result:(0x2268c704) → 抢红包结果处理
+    // (IDA 反编译实锤:expired/succeed/failed + diamondCount + giftId + boxId,
+    // 埋点 ttlive_redpacket_rushed_status)。手动抢(UI 路径)没经过 requestReceive/
+    // requestLuckyBoxReceiveApi,这里是判定「抢中没」的关键观察点。
+    // 期望签名 v@:q@@@(status, error, box, result);编码不符只打日志防 crash。
+    SEL rushSel = NSSelectorFromString(@"monitorRushBoxWithStatus:error:box:result:");
+    Method rm = class_getInstanceMethod(storeCls, rushSel);
+    if (rm) {
+        NSString *enc = [NSString stringWithUTF8String:method_getTypeEncoding(rm) ?: ""];
+        FuLog(@"[抢红包结果签名] %@", enc.length ? enc : @"?");
+        if ([enc rangeOfString:@"q@@@"].location != NSNotFound) {
+            IMP hRush = imp_implementationWithBlock(^(id self, SEL cmd, long long status,
+                                                     id error, id box, id result) {
+                FuLog(@"[抢红包结果] status=%lld error=%@ box=%@ result=%@",
+                      status, error, box, result);
+                ((void (*)(id, SEL, long long, id, id, id))objc_msgSend)(self,
+                    NSSelectorFromString(
+                        @"fudai_orig_monitorRushBoxWithStatus:error:box:result:"),
+                    status, error, box, result);
+            });
+            FuHookMethod(storeCls, rushSel, @"fudai_orig", hRush);
+        }
+    }
+
+    // Store.redEnvelopeDidFinish:(updateRedenvelope:completion: 反编译实锤:
+    // [store redEnvelopeDidFinish:...],红包流程完成回调)。返回类型分支处理:
+    // @@:=返回 id;v@:=返回 void,block 签名必须匹配否则 crash。
+    SEL finSel = NSSelectorFromString(@"redEnvelopeDidFinish:");
+    Method fm = class_getInstanceMethod(storeCls, finSel);
+    if (fm) {
+        NSString *enc = [NSString stringWithUTF8String:method_getTypeEncoding(fm) ?: ""];
+        FuLog(@"[红包完成签名] %@", enc.length ? enc : @"?");
+        if ([enc hasPrefix:@"@@"]) {
+            IMP hFin = imp_implementationWithBlock(^(id self, SEL cmd, id envelope) {
+                FuLog(@"[红包完成] envelope=%@", envelope);
+                return ((id (*)(id, SEL, id))objc_msgSend)(self,
+                    NSSelectorFromString(@"fudai_orig_redEnvelopeDidFinish:"), envelope);
+            });
+            FuHookMethod(storeCls, finSel, @"fudai_orig", hFin);
+        } else if ([enc hasPrefix:@"v@"]) {
+            IMP hFin = imp_implementationWithBlock(^(id self, SEL cmd, id envelope) {
+                FuLog(@"[红包完成] envelope=%@", envelope);
+                ((void (*)(id, SEL, id))objc_msgSend)(self,
+                    NSSelectorFromString(@"fudai_orig_redEnvelopeDidFinish:"), envelope);
+            });
+            FuHookMethod(storeCls, finSel, @"fudai_orig", hFin);
+        }
+    }
+
     sRedEnvHookApplied = YES;
     FuLog(@"红包原生链路hook完成(store=%d api=%d/%d/%d)",
           a, b, c, (d ? 1 : 0) + (e ? 1 : 0));

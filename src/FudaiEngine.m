@@ -495,6 +495,12 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
         self.redpackModelDumpTries++;
         NSString *dump = [FudaiScan v2RedEnvelopeModelDump];
         if (dump) FuLog(@"红包模型dump:\n%@", dump);
+        else if (self.redpackModelDumpTries == 1) {
+            // 16:40 实测:首房 componentMount 早于 hook 挂载 → Store 未登记,dump 查空。
+            // 打印登记数定位;hook 就位后进下一个房间即会正常登记。
+            FuLog(@"红包模型dump:空(Store 登记数=%ld,componentMount 可能早于 hook)",
+                  (long)[FudaiScan registeredRedEnvelopeStores].count);
+        }
     }
 
     // 弹窗在屏:文本探测为准,标题是图片时用精确「抢」视图兜底
@@ -505,7 +511,13 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     // 弹窗从在屏到消失且近期点过「抢」→ 报一次本房点抢次数。
     if (self.redpackPopupWasShowing && !popupVisible && self.redpackGrabCount > 0 &&
         self.redpackGrabbedAt && [now timeIntervalSinceDate:self.redpackGrabbedAt] < 6.0) {
-        FuLogKey(@"红包弹窗已收起(本房点「抢」%ld 次)", (long)self.redpackGrabCount);
+        // 16:40 实测:点「抢」1s 后弹窗自动收起但无任何领取 hook 命中——带 Store
+        // 状态收尾,用模型 boxStatus 变化判断是真抢中还是空放
+        NSString *d = [FudaiScan v2RedEnvelopeModelDump];
+        FuLogKey(@"红包弹窗已收起(本房点「抢」%ld 次,store=%ld)%@",
+                 (long)self.redpackGrabCount,
+                 (long)[FudaiScan registeredRedEnvelopeStores].count,
+                 d ? [NSString stringWithFormat:@"\n%@", d] : @"");
     }
     self.redpackPopupWasShowing = popupVisible;
     if (popupVisible) {
