@@ -466,6 +466,17 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     FudaiConfig *cfg = [FudaiConfig shared];
     if (!cfg.diamondRedpackAuto) return;
     if (self.redpackTries >= 12) return;
+    // 红包原生链路运行时 hook(HTS framework 晚于 %ctor 加载,每拍 ensure 直到成功)
+    [FudaiScan ensureRedEnvelopeRuntimeHooks];
+    // 自学习观察到位时报一次(手动抢拿到 reqType 后,原生直抢随即可用)
+    static BOOL sObservedLogged = NO;
+    if (!sObservedLogged) {
+        NSString *obs = [FudaiScan redEnvObservedSummary];
+        if (obs) {
+            sObservedLogged = YES;
+            FuLog(@"原生直抢就绪(%@)", obs);
+        }
+    }
 
     NSDictionary *snap = [FudaiScan v2DiamondRedpackSnapshot];
     NSDate *now = [NSDate date];
@@ -529,6 +540,18 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
         // 点过「抢」2.5s 内不重复点(09:32 实测 1s 内连点两次);等结果页/轮换
         if (self.redpackGrabbedAt &&
             [now timeIntervalSinceDate:self.redpackGrabbedAt] < 2.5) return;
+        // 原生直抢优先(自学习:手动抢一次拿到 reqType 后启用;boxId 直读
+        // Store.currentShowingSmallRedEnvelope / 挂件 _redEnvelope 模型)。
+        // 失败或不可用时回落 UI 通道点「抢」。
+        NSString *boxId = [FudaiScan v2CurrentRedEnvelopeBoxId];
+        if (boxId && [FudaiScan v2NativeGrabRedpack:boxId]) {
+            self.redpackGrabbedAt = now;
+            self.redpackGrabCount++;
+            self.redpackTries++;
+            [cfg bumpRedpack];
+            FuLog(@"红包原生直抢已发起(boxId=%@)", boxId);
+            return;
+        }
         if ([FudaiScan tapDiamondGrabButton]) {
             self.redpackGrabbedAt = now;
             self.redpackGrabCount++;

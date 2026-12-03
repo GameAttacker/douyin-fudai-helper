@@ -281,6 +281,201 @@ static NSMutableArray *sRedEnvelopeAPIs = nil;
     return [sRedEnvelopeStores ?: @[] copy];
 }
 
+#pragma mark - 红包原生领取链路:运行时惰性 hook + 自学习原生直抢
+
+// 15:52 IDA 反编译实锤完整链路:
+//   Lynx「抢」→ HTSRedEnvelopeStore.requestReceiveWithBoxIds:result:count:reqType:
+//   → IESLiveRevenuePlayRedEnvelopeAPIImpl.requestLuckyBoxReceiveApiWithReqType:boxIds:completion:
+//   → POST /luckybox/receive/(参数 box_id_str + req_type,响应模型 ReceiveLuckyBoxResponse)
+// 参数类型均为反编译实锤(count/reqType 是整数,result/boxIds/completion 是对象)。
+// Logos %hook 对 HTSRedEnvelopeStore 全程零输出(15:36 实测,疑 HTS framework
+// 晚于 %ctor 加载导致类查找落空)→ 改运行时惰性 hook:引擎每拍 ensure,
+// 两个类都加载成功后 hook 一次(别名选择器防重复 hook)。
+// APIImpl 无 ivar 无状态 → 可直接 alloc/init 实例发起领取(原生直抢)。
+// reqType 语义客户端侧未知 → 不猜:手动抢一次被 hook 观察到真实 reqType 后,
+// 插件复用同一 reqType 原生直抢;未观察到前只走 UI 通道(点「抢」)。
+
+static BOOL sRedEnvHookApplied = NO;
+static NSInteger sRedEnvObservedReqType = -1;   // 手动抢观察到的 reqType(-1=未观察)
+static NSString *sRedEnvObservedBoxIds = nil;   // 手动抢观察到的 boxIds 描述
+static NSDate *sRedEnvObservedAt = nil;
+
+// 换 IMP 前先把原实现挂到别名选择器上;别名已存在=已 hook 过,跳过防叠加。
+static BOOL FuHookMethod(Class cls, SEL sel, NSString *prefix, IMP newImp) {
+    if (!cls || !sel || !newImp) return NO;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return NO;
+    SEL alias = NSSelectorFromString([NSString stringWithFormat:@"%@_%@",
+                                      prefix, NSStringFromSelector(sel)]);
+    if (class_getInstanceMethod(cls, alias)) return NO;   // 已 hook
+    IMP orig = method_getImplementation(m);
+    if (!class_addMethod(cls, alias, orig, method_getTypeEncoding(m))) return NO;
+    method_setImplementation(m, newImp);
+    return YES;
+}
+
++ (void)ensureRedEnvelopeRuntimeHooks {
+    if (sRedEnvHookApplied) return;
+    Class storeCls = objc_getClass("HTSRedEnvelopeStore");
+    Class apiCls = objc_getClass("IESLiveRevenuePlayRedEnvelopeAPIImpl");
+    if (!storeCls || !apiCls) return;   // 未加载齐,下一拍再试(引擎 0.24s 一拍)
+
+    // Store.componentMount → 登记 Store 实例(模型/队列的读取入口)
+    IMP hMount = imp_implementationWithBlock(^(id self, SEL cmd) {
+        [FudaiScan noteRedEnvelopeStore:self];
+        ((void (*)(id, SEL))objc_msgSend)(self,
+            NSSelectorFromString(@"fudai_orig_componentMount"));
+    });
+    BOOL a = FuHookMethod(storeCls, @selector(componentMount), @"fudai_orig", hMount);
+
+    // Store.requestReceiveWithBoxIds:result:count:reqType: → 领取请求打点
+    // (手动抢一次即拿到真实 reqType/boxIds,自学习的来源)
+    IMP hReq = imp_implementationWithBlock(^(id self, SEL cmd, id boxIds, id result,
+                                             long long count, long long reqType) {
+        FuLog(@"[领取请求] boxIds=%@ count=%lld reqType=%lld result=%@",
+              boxIds, count, reqType, result);
+        sRedEnvObservedReqType = reqType;
+        sRedEnvObservedBoxIds = [boxIds description];
+        sRedEnvObservedAt = [NSDate date];
+        ((void (*)(id, SEL, id, id, long long, long long))objc_msgSend)(self,
+            NSSelectorFromString(@"fudai_orig_requestReceiveWithBoxIds:result:count:reqType:"),
+            boxIds, result, count, reqType);
+    });
+    BOOL b = FuHookMethod(storeCls,
+        NSSelectorFromString(@"requestReceiveWithBoxIds:result:count:reqType:"),
+        @"fudai_orig", hReq);
+
+    // Store.handleReceivedRedEnvelope:isByHand:message: → 红包到达(模型类名暴露)
+    IMP hRecv = imp_implementationWithBlock(^(id self, SEL cmd, id envelope,
+                                              BOOL byHand, id message) {
+        FuLog(@"[红包到达] 模型=%@ isByHand=%d", NSStringFromClass([envelope class]), byHand);
+        ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(self,
+            NSSelectorFromString(@"fudai_orig_handleReceivedRedEnvelope:isByHand:message:"),
+            envelope, byHand, message);
+    });
+    BOOL c = FuHookMethod(storeCls,
+        NSSelectorFromString(@"handleReceivedRedEnvelope:isByHand:message:"),
+        @"fudai_orig", hRecv);
+
+    // API.fetchAllRedEnvelopesWithRoomId: → 登记实例 + roomId 打点
+    IMP hFetch = imp_implementationWithBlock(^(id self, SEL cmd, id roomId) {
+        [FudaiScan noteRedEnvelopeAPI:self];
+        FuLog(@"[红包API] fetchAll roomId=%@", roomId);
+        ((void (*)(id, SEL, id))objc_msgSend)(self,
+            NSSelectorFromString(@"fudai_orig_fetchAllRedEnvelopesWithRoomId:"), roomId);
+    });
+    BOOL d = FuHookMethod(apiCls,
+        NSSelectorFromString(@"fetchAllRedEnvelopesWithRoomId:"), @"fudai_orig", hFetch);
+
+    // API.requestLuckyBoxReceiveApiWithReqType:boxIds:completion: → 真正发请求处
+    IMP hApiRecv = imp_implementationWithBlock(^(id self, SEL cmd, long long reqType,
+                                                 id boxIds, id completion) {
+        FuLog(@"[领取API] reqType=%lld boxIds=%@", reqType, boxIds);
+        if (sRedEnvObservedReqType < 0) {
+            sRedEnvObservedReqType = reqType;
+            sRedEnvObservedBoxIds = [boxIds description];
+            sRedEnvObservedAt = [NSDate date];
+        }
+        ((void (*)(id, SEL, long long, id, id))objc_msgSend)(self,
+            NSSelectorFromString(@"fudai_orig_requestLuckyBoxReceiveApiWithReqType:boxIds:completion:"),
+            reqType, boxIds, completion);
+    });
+    BOOL e = FuHookMethod(apiCls,
+        NSSelectorFromString(@"requestLuckyBoxReceiveApiWithReqType:boxIds:completion:"),
+        @"fudai_orig", hApiRecv);
+
+    // API.requestLuckyboxShortTouchApiWithRoomId: → 登记实例(兜底登记点)
+    IMP hShort = imp_implementationWithBlock(^(id self, SEL cmd, id roomId) {
+        [FudaiScan noteRedEnvelopeAPI:self];
+        ((void (*)(id, SEL, id))objc_msgSend)(self,
+            NSSelectorFromString(@"fudai_orig_requestLuckyboxShortTouchApiWithRoomId:"), roomId);
+    });
+    FuHookMethod(apiCls,
+        NSSelectorFromString(@"requestLuckyboxShortTouchApiWithRoomId:"),
+        @"fudai_orig", hShort);
+
+    sRedEnvHookApplied = YES;
+    FuLog(@"红包原生链路hook完成(store=%d api=%d/%d/%d)",
+          a, b, c, (d ? 1 : 0) + (e ? 1 : 0));
+}
+
+// 手动抢观察到的 reqType 摘要(nil=尚未观察到,原生直抢不可用)
++ (NSString *)redEnvObservedSummary {
+    if (sRedEnvObservedReqType < 0) return nil;
+    return [NSString stringWithFormat:@"reqType=%ld boxIds=%@ (%.0fs 前)",
+            (long)sRedEnvObservedReqType, sRedEnvObservedBoxIds ?: @"",
+            -[sRedEnvObservedAt timeIntervalSinceNow]];
+}
+
+// 原生直抢:自学习 reqType + 自建 APIImpl 实例(无 ivar 无状态,IDA 实锤),
+// 绕过 Lynx 触摸/弹窗直接发领取请求。未观察到 reqType 时返回 NO(走 UI 通道)。
++ (BOOL)v2NativeGrabRedpack:(NSString *)boxId {
+    if (sRedEnvObservedReqType < 0 || boxId.length == 0) return NO;
+    static NSDate *lastAt = nil;
+    NSDate *now = [NSDate date];
+    if (lastAt && [now timeIntervalSinceDate:lastAt] < 2.0) return NO;
+    Class apiCls = objc_getClass("IESLiveRevenuePlayRedEnvelopeAPIImpl");
+    if (!apiCls) return NO;
+    id api = [[apiCls alloc] init];
+    if (!api) return NO;
+    lastAt = now;
+    FuLog(@"原生直抢发起:reqType=%ld boxId=%@", (long)sRedEnvObservedReqType, boxId);
+    @try {
+        id completion = ^(id response) {
+            FuLog(@"[原生直抢响应] %@", response);
+        };
+        ((void (*)(id, SEL, long long, id, id))objc_msgSend)(api,
+            NSSelectorFromString(@"requestLuckyBoxReceiveApiWithReqType:boxIds:completion:"),
+            sRedEnvObservedReqType, @[boxId], completion);
+        return YES;
+    } @catch (NSException *ex) {
+        FuLog(@"原生直抢异常:%@", ex.name);
+        return NO;
+    }
+}
+
+// 当前在屏红包的 boxId(原生直抢的入参)。
+// ① Store.currentShowingSmallRedEnvelope / currentShowingRedEnvelope(模型响应 boxId,
+//    monitorRushBox 反编译实锤 [box boxId]);
+// ② Fragment.smallRedEnvelopeView(HTSSmallRedEnvelopeView)的 _redEnvelope ivar(KVC)。
++ (NSString *)v2CurrentRedEnvelopeBoxId {
+    SEL boxIdSel = NSSelectorFromString(@"boxId");
+    NSString *boxOf = ^(id model) {
+        if (!model || ![model respondsToSelector:boxIdSel]) return (NSString *)nil;
+        @try {
+            id v = ((id (*)(id, SEL))objc_msgSend)(model, boxIdSel);
+            NSString *s = ([v isKindOfClass:[NSString class]] ? v :
+                           ([v isKindOfClass:[NSNumber class]] ? [(NSNumber *)v stringValue] : nil));
+            if (s.length && ![s isEqualToString:@"0"]) return s;
+        } @catch (NSException *e) { }
+        return (NSString *)nil;
+    };
+    for (id store in sRedEnvelopeStores ?: @[]) {
+        for (NSString *sel in @[@"currentShowingSmallRedEnvelope", @"currentShowingRedEnvelope"]) {
+            SEL s = NSSelectorFromString(sel);
+            if (![store respondsToSelector:s]) continue;
+            @try {
+                id model = ((id (*)(id, SEL))objc_msgSend)(store, s);
+                NSString *bid = boxOf(model);
+                if (bid) return bid;
+            } @catch (NSException *e) { }
+        }
+    }
+    // ② 挂件视图模型(HTSSmallRedEnvelopeView._redEnvelope)
+    SEL viewSel = NSSelectorFromString(@"smallRedEnvelopeView");
+    id frag = [self currentRedEnvelopeFragment];
+    if (frag && [frag respondsToSelector:viewSel]) {
+        @try {
+            UIView *v = ((UIView * (*)(id, SEL))objc_msgSend)(frag, viewSel);
+            if ([v isKindOfClass:objc_getClass("HTSSmallRedEnvelopeView")]) {
+                NSString *bid = boxOf([v valueForKey:@"redEnvelope"]);
+                if (bid) return bid;
+            }
+        } @catch (NSException *e) { }
+    }
+    return nil;
+}
+
 + (void)noteRedEnvelopeFragment:(id)fragment {
     if (!fragment) return;
     static dispatch_once_t once;

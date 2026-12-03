@@ -105,72 +105,14 @@
 
 %end
 
-// 直播间红包 Store 登记 + 领取链路观察(12-03 IDA 实锤:HTSRedEnvelopeStore,129 方法):
-//   requestReceiveWithBoxIds:result:count:reqType: —— 原生领取网络 API(Lynx「抢」最终调它)
-//   handleReceivedRedEnvelope:isByHand:message: —— 红包推送到达入口(模型类名在这里暴露)
-// 打点目的:用户手动抢一次红包,日志即可拿到真实 boxIds/count/reqType 与红包模型类名,
-// 下一步就能绕过 Lynx 触摸直接调 API 抢(合成触摸对 Lynx 热区不可靠,10:44 实测连点 8 次无效)。
-%hook HTSRedEnvelopeStore
-
-- (void)componentMount {
-    %orig;
-    [FudaiScan noteRedEnvelopeStore:(id)self];
-}
-
-- (void)componentUnmount {
-    [FudaiScan forgetRedEnvelopeStore:(id)self];
-    %orig;
-}
-
-- (void)requestReceiveWithBoxIds:(id)boxIds result:(id)result
-                           count:(long long)count reqType:(long long)reqType {
-    FuLog(@"[领取请求] boxIds=%@ count=%lld reqType=%lld result=%@",
-          boxIds, count, reqType, result);
-    %orig;
-}
-
-// 领取结果处理(IDA: p_dealWithRedEnvelopResult:now:nativeTimeInterval: 0x22689988)。
-// 手动/自动抢的结果都从这里过——拿到 result 结构就能给引擎做「抢到了/没抢到」反馈。
-- (void)p_dealWithRedEnvelopResult:(id)result now:(id)now
-                 nativeTimeInterval:(long long)ti {
-    FuLog(@"[领取结果] result=%@ now=%@ ti=%lld", result, now, ti);
-    %orig;
-}
-
-- (void)handleReceivedRedEnvelope:(id)envelope isByHand:(BOOL)byHand message:(id)message {
-    FuLog(@"[红包到达] 模型=%@ isByHand=%d envelope=%@",
-          NSStringFromClass([envelope class]), byHand, envelope);
-    %orig;
-}
-
-%end
-
-// 红包网络 API(12-03 IDA 缓存实锤:IESLiveRevenuePlayRedEnvelopeAPIImpl,5 方法)。
-// 15:36 实测用户手动抢一次,[领取请求](Store.requestReceiveWithBoxIds)零输出
-// → Lynx「抢」走的不是 Store,而是这里的 requestLuckyBoxReceiveApiWithReqType:
-// boxIds:completion:(LuckyBox 命名与挂件系统一致)。打点拿真实 reqType/boxIds,
-// 登记实例为原生直抢铺路。
-%hook IESLiveRevenuePlayRedEnvelopeAPIImpl
-
-- (void)fetchAllRedEnvelopesWithRoomId:(id)roomId {
-    [FudaiScan noteRedEnvelopeAPI:(id)self];
-    FuLog(@"[红包API] fetchAll roomId=%@", roomId);
-    %orig;
-}
-
-- (void)requestLuckyboxShortTouchApiWithRoomId:(id)roomId {
-    [FudaiScan noteRedEnvelopeAPI:(id)self];
-    %orig;
-}
-
-- (void)requestLuckyBoxReceiveApiWithReqType:(long long)reqType boxIds:(id)boxIds
-                                  completion:(id)completion {
-    [FudaiScan noteRedEnvelopeAPI:(id)self];
-    FuLog(@"[领取API] reqType=%lld boxIds=%@", reqType, boxIds);
-    %orig;
-}
-
-%end
+// 直播间红包 Store + 网络 API 的观察 hook 已迁移到 FudaiScan 的运行时惰性 hook
+// (ensureRedEnvelopeRuntimeHooks,IDA 反编译实锤链路后重写):
+//   Lynx「抢」→ HTSRedEnvelopeStore.requestReceiveWithBoxIds:result:count:reqType:
+//   → IESLiveRevenuePlayRedEnvelopeAPIImpl.requestLuckyBoxReceiveApiWithReqType:
+//     boxIds:completion: → POST /luckybox/receive/
+// 15:36 实测 Logos %hook 对 HTSRedEnvelopeStore 全程零输出(HTS framework 晚于
+// %ctor 加载,类查找落空)→ 引擎每拍 ensure,类加载后运行时 hook 一次,并支持
+// 自学习:手动抢一次拿到真实 reqType/boxIds 后,插件可原生直抢绕过 UI。
 
 %hook IESLiveLotteryActionMethodImpl
 

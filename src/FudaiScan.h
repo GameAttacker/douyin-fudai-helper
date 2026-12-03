@@ -192,6 +192,15 @@ extern BOOL FuIsOwnChrome(UIView *view);
 + (void)noteRedEnvelopeAPI:(id)api;
 + (NSArray *)registeredRedEnvelopeAPIs;
 + (NSArray *)registeredRedEnvelopeStores;
+/// 红包原生领取链路运行时惰性 hook(引擎每拍调用;两个类都加载后 hook 一次)。
+/// 替代 Logos %hook(HTS framework 晚于 %ctor 加载导致 Logos hook 落空)。
++ (void)ensureRedEnvelopeRuntimeHooks;
+/// 手动抢观察到的 reqType/boxIds 摘要(nil=尚未观察到)
++ (NSString *)redEnvObservedSummary;
+/// 原生直抢:自学习 reqType + 自建 APIImpl 实例直接发领取请求(未观察到返回 NO)
++ (BOOL)v2NativeGrabRedpack:(NSString *)boxId;
+/// 当前在屏红包的 boxId(Store 模型 / 挂件视图 _redEnvelope 双来源;nil=取不到)
++ (NSString *)v2CurrentRedEnvelopeBoxId;
 /// 强直播证据(VC 链/视图层确有直播特征,不依赖 Fragment 残留)。
 /// 划走前复核,防止 Fragment 未注销时把普通视频流当直播间自动下滑。
 + (BOOL)strongLiveEvidence;
