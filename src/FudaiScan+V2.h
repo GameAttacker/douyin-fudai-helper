@@ -36,6 +36,12 @@
 + (BOOL)diamondGrabExactViewPresent;
 /// 条件红包点「抢」后的确认框(「确认发送/送1枚人气票」)
 + (BOOL)tapDiamondGrabConfirm;
+/// 屏上全部红包挂件(按 y,x 排序;一房多红包轮换的枚举源)
++ (NSArray *)v2RedEnvelopePendantViews;
++ (NSInteger)v2RedEnvelopePendantCount;
+/// 打开第 index 个红包挂件(0 起);索引越界返回 NO
++ (BOOL)v2OpenRedpackPendant:(NSInteger)index;
+
 /// 关闭跳过的条件红包弹窗(锚定「抢」按钮的卡片区,禁全局无障碍兜底)
 + (BOOL)closeDiamondGrabPopup;
 /// 红包模型直读 dump(Store.currentShowingSmallRedEnvelope 等,boxId 探查;

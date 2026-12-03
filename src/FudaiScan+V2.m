@@ -600,6 +600,83 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
     } @catch (NSException *e) { return nil; }
 }
 
+// 屏上全部红包挂件候选(一房多红包轮换,16:23 实测一房 3 个红包:旧逻辑只点
+// 第一个,发现是人气红包就关弹窗+8s 封印,之后还是点同一个——2/3 号免费红包
+// 永远轮不到)。来源:
+//   ① 类名含 RedEnvelope 且响应 onTapped(Lynx 挂件 IESLiveRedEnvelopeLynxView /
+//      原生 HTSSmallRedEnvelopeView)
+//   ② 文本挂件(精确「红包」或「价值…钻」小尺寸视图)
+// 过滤:可见、10~200pt、屏幕上部 0.30H(挂件实测 y≈147≈0.18H;弹窗卡片区在屏中
+// 下部,不会混入);祖先已在集合中的子视图跳过(防同一挂件按父子重复计数)。
+// 返回按(y,x)排序,轮换顺序与屏面从上到下、从左到右一致。
++ (NSArray *)v2RedEnvelopePendantViews {
+    UIWindow *win = [FudaiScan keyWindow];
+    if (!win) return nil;
+    CGFloat yLimit = win.bounds.size.height * 0.30;
+    NSMutableOrderedSet *seen = [NSMutableOrderedSet orderedSet];
+    SEL tappedSel = NSSelectorFromString(@"onTapped");
+    [FudaiScan walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+        if (view.hidden || view.alpha < 0.05) return;
+        CGFloat w = view.bounds.size.width, h = view.bounds.size.height;
+        if (w < 10 || w > 200 || h < 10 || h > 200) return;
+        CGPoint origin = [view convertPoint:view.bounds.origin toView:nil];
+        if (origin.y > yLimit) return;
+        BOOL isRed = [NSStringFromClass([view class])
+            rangeOfString:@"RedEnvelope"].location != NSNotFound;
+        BOOL hit = (isRed && [view respondsToSelector:tappedSel]);
+        if (!hit) {
+            NSString *text = [[FudaiScan textOfView:view]
+                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (!text.length || text.length > 24) return;
+            hit = [text isEqualToString:@"红包"] ||
+                  ([text rangeOfString:@"价值"].location != NSNotFound &&
+                   [text rangeOfString:@"钻"].location != NSNotFound);
+        }
+        if (!hit) return;
+        for (UIView *s in seen) {
+            if ([view isDescendantOfView:s]) return;   // 祖先已计,防重复
+        }
+        [seen addObject:view];
+    }];
+    return [seen.array sortedArrayUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        CGPoint pa = [a convertPoint:a.bounds.origin toView:nil];
+        CGPoint pb = [b convertPoint:b.bounds.origin toView:nil];
+        if (pa.y != pb.y) return pa.y < pb.y ? NSOrderedAscending : NSOrderedDescending;
+        return pa.x < pb.x ? NSOrderedAscending :
+               (pa.x > pb.x ? NSOrderedDescending : NSOrderedSame);
+    }];
+}
+
++ (NSInteger)v2RedEnvelopePendantCount {
+    return [self v2RedEnvelopePendantViews].count;
+}
+
+// 打开第 index 个红包挂件(0 起,轮换入口)。直调 onTapped 优先(真人点击等价,
+// 合成触摸对 Lynx 热区不可靠),合成触摸兜底。1.5s 节流(引擎 0.24s 一拍,连点
+// 会把刚起的弹窗 toggle 掉)。
++ (BOOL)v2OpenRedpackPendant:(NSInteger)index {
+    static NSDate *lastOpenAt = nil;
+    NSDate *now = [NSDate date];
+    if (lastOpenAt && [now timeIntervalSinceDate:lastOpenAt] < 1.5) return NO;
+    NSArray *views = [self v2RedEnvelopePendantViews];
+    if (index < 0 || index >= (NSInteger)views.count) return NO;
+    UIView *v = views[index];
+    CGPoint origin = [v convertPoint:v.bounds.origin toView:nil];
+    SEL tapped = NSSelectorFromString(@"onTapped");
+    if ([v respondsToSelector:tapped]) {
+        ((void (*)(id, SEL))objc_msgSend)(v, tapped);
+        FuLog(@"点第 %ld 个红包挂件 onTapped(%@ @ %.0f,%.0f)",
+              (long)index + 1, v.class, origin.x, origin.y);
+    } else if ([FudaiScan tap:v]) {
+        FuLog(@"点第 %ld 个红包挂件(合成触摸 %@ @ %.0f,%.0f)",
+              (long)index + 1, v.class, origin.x, origin.y);
+    } else {
+        return NO;
+    }
+    lastOpenAt = now;
+    return YES;
+}
+
 // 打开红包弹窗(1.2s 节流:引擎 0.5s 一拍,连点会重复发起路由)。
 // 优先级(12-03 IDA 实锤后重排):
 //   ① 原生钻石红包按钮(hook Pineapple 命中时)
