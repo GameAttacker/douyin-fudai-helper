@@ -217,6 +217,19 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     self.notLiveSince = nil;
     if (self.stage == FuV2StageIdle) [self enterRoom];
 
+    // 误入搜索信息流守卫(10:19:56 日志实锤:切台偶发滑进搜索页
+    // AWESearchViewController/test_search_transfer_feed,旧版当直播间白等 4s)。
+    // 点「返回」退出并继续划走,不浪费红包/福袋等待窗口。
+    {
+        NSString *chain = [FudaiScan topViewControllerClassChain] ?: @"";
+        if ([chain rangeOfString:@"AWESearch"].location != NSNotFound) {
+            FuLog(@"误入搜索页,点返回并继续划走");
+            [FudaiScan tapFirstMatching:@[@"返回"]];
+            [self swipeAway:@"误入搜索页"];
+            return;
+        }
+    }
+
     // 仅检测模式:只观测不点按、不划走(面板开关与巡逻模式都认)
     if (cfg.detectOnly || cfg.patrolMode == FuPatrolModeDetectOnly) {
         NSDictionary *snap = [FudaiScan v2LotterySnapshot];
@@ -685,9 +698,27 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     }
     self.dataReadySince = nil;
 
-    FuLog(@"第 %ld 轮条件:剩余=%@ 口令=%@ 关注=%@ 分享=%@ 粉丝团=%@(等级%@ 需钻%@) 未知=%@",
-          (long)self.bagRound, snap[@"remain"], snap[@"code"], snap[@"follow"],
-          snap[@"share"], snap[@"fansClub"], snap[@"fansLevel"], snap[@"diamondCost"], snap[@"unknown"]);
+    // 条件行节流(10:18 日志实锤:划走被红包暂缓时解析条件每拍重跑,该行每秒刷屏)。
+    // 签名不含剩余秒数(它每秒必变);条件组合没变时 10s 才重打一条。
+    {
+        NSString *condSig = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%@|%@",
+                             snap[@"code"], snap[@"follow"], snap[@"share"],
+                             snap[@"fansClub"], snap[@"fansLevel"],
+                             snap[@"diamondCost"], snap[@"unknown"]];
+        static NSString *lastCondSig = nil;
+        static NSDate *lastCondLogAt = nil;
+        NSDate *nowC = [NSDate date];
+        BOOL changed = ![condSig isEqualToString:lastCondSig ?: @""];
+        if (changed || !lastCondLogAt ||
+            [nowC timeIntervalSinceDate:lastCondLogAt] >= 10.0) {
+            FuLog(@"第 %ld 轮条件:剩余=%@ 口令=%@ 关注=%@ 分享=%@ 粉丝团=%@(等级%@ 需钻%@) 未知=%@",
+                  (long)self.bagRound, snap[@"remain"], snap[@"code"], snap[@"follow"],
+                  snap[@"share"], snap[@"fansClub"], snap[@"fansLevel"],
+                  snap[@"diamondCost"], snap[@"unknown"]);
+            lastCondSig = condSig;
+            lastCondLogAt = nowC;
+        }
+    }
 
     // 4:时间参数过滤
     NSInteger remain = [snap[@"remain"] integerValue];
