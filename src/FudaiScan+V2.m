@@ -362,11 +362,31 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
 // 「抢购」点开(弹开个人资料卡,等同于误触),绝不放宽。
 // 通道:① 原生视图树精确「抢」 ② H5 注入(弹窗若是 H5/Lynx 承载,JS 取最短
 // 文本节点,天然命中按钮而非标题「xx的红包」)。
+// 视图级弹窗探测:精确「抢」按钮视图(30~340pt 大按钮)是否在窗口上。
+// 弹窗标题/倒计时可能是图片(09:09 实测:挂件点了弹窗文本一直不出来),但「抢」
+// 按钮本身是文本(09:09:27 精确命中实锤)——文本探测漏网时用它兜底。
++ (BOOL)diamondGrabExactViewPresent {
+    UIWindow *win = [FudaiScan keyWindow];
+    if (!win) return NO;
+    __block BOOL present = NO;
+    [FudaiScan walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+        CGFloat w = view.bounds.size.width, h = view.bounds.size.height;
+        if (w < 30 || w > 340 || h < 30 || h > 340) return;
+        NSString *text = [[FudaiScan textOfView:view]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([text isEqualToString:@"抢"]) { present = YES; *stop = YES; }
+    }];
+    return present;
+}
+
+// 点弹窗里的「抢」按钮。只认精确文本「抢」——子串匹配会把弹幕「抢到了」/
+// 「抢购」点开(弹开个人资料卡,等同于误触),绝不放宽。
+// 通道:① 原生视图树精确「抢」(轮播多卡取离屏心最近,防点侧卡)
+// ② H5 注入(仅在文本探测确认弹窗在屏时——纯视图命中也可能是弹幕恰为「抢」,
+//    不放 JS 防误点)。
 + (BOOL)tapDiamondGrabButton {
     UIWindow *win = [FudaiScan keyWindow];
     if (win) {
-        // 弹窗是轮播卡片(两侧相邻卡的「抢」可能露边),取离屏幕中心最近的精确
-        // 「抢」,而不是 DFS 第一个,防点到侧卡。
         CGFloat W = win.bounds.size.width, H = win.bounds.size.height;
         CGPoint center = CGPointMake(W / 2, H / 2);
         __block UIView *exact = nil;
@@ -388,7 +408,8 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
             return YES;
         }
     }
-    if ([FudaiScan tapJoinButtonViaJS:@[@"抢", @"打开红包", @"拆红包"]]) {
+    if ([self diamondGrabPanelShowing] &&
+        [FudaiScan tapJoinButtonViaJS:@[@"抢", @"打开红包", @"拆红包"]]) {
         FuLog(@"红包弹窗点「抢」:H5 注入已派发");
         return YES;
     }

@@ -99,6 +99,9 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 @property (assign, nonatomic) NSDate *redpackGrabbedAt;    // 最近一次点「抢」成功(4s 内不重开弹窗)
 @property (assign, nonatomic) NSDate *redpackSkipUntil;    // 条件红包跳过期(8s 内不再开弹窗)
 @property (assign, nonatomic) NSInteger redpackConfirmTries; // 条件红包确认框补点次数
+@property (assign, nonatomic) NSDate *redpackPendantWaitUntil; // 点挂件后等 Lynx 弹窗渲染(3.5s 内不重按)
+@property (assign, nonatomic) NSInteger redpackPendantTries;   // 点挂件开弹窗次数(3 次没起就放弃本房)
+@property (assign, nonatomic) NSDate *redpackFirstSeenAt;      // 本房红包首次发现(划走避让 15s 预算起点)
 
 @property (copy, nonatomic) NSString *lastLogSig;
 @property (copy, nonatomic) NSString *roomClassChain;
@@ -293,6 +296,9 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     self.redpackGrabbedAt = nil;
     self.redpackSkipUntil = nil;
     self.redpackConfirmTries = 0;
+    self.redpackPendantWaitUntil = nil;
+    self.redpackPendantTries = 0;
+    self.redpackFirstSeenAt = nil;
     self.swipeRetry = 0;
     self.joinedInRoom = 0;
     self.lastLogSig = nil;
@@ -316,6 +322,12 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 
 - (void)swipeAway:(NSString *)reason {
     if (self.stage == FuV2StageSwipe) return;
+    // 红包避让:弹窗在屏/刚点过抢/挂件等待期内不划走(09:09 实测:抢到一半被
+    // 「数据未就绪」划走,弹窗悬在半空)。下播房间不避让,立刻走。
+    if ([reason rangeOfString:@"下播"].location == NSNotFound && [self redpackHoldSwipe]) {
+        [self logOnce:@"红包处理中,暂缓划走"];
+        return;
+    }
     self.swipeReason = reason;
     self.swipeRetry = 0;
     self.swipeStartedAt = [NSDate date];
@@ -404,10 +416,17 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 
     NSDictionary *snap = [FudaiScan v2DiamondRedpackSnapshot];
     NSDate *now = [NSDate date];
+    if ([snap[@"hasItem"] boolValue] && !self.redpackFirstSeenAt) {
+        self.redpackFirstSeenAt = now;   // 划走避让 15s 预算起点
+    }
 
-    if ([snap[@"popupShowing"] boolValue]) {
+    // 弹窗在屏:文本探测为准,标题是图片时用精确「抢」视图兜底
+    BOOL popupText = [snap[@"popupShowing"] boolValue];
+    BOOL popupView = popupText ? NO : [FudaiScan diamondGrabExactViewPresent];
+    if (popupText || popupView) {
         NSDictionary *pop = [FudaiScan v2DiamondPopupSnapshot];
-        BOOL conditional = [pop[@"conditional"] boolValue];
+        // 条件判定只有文本可见时才可靠(人气红包/送人气票/需N钻都是文本)
+        BOOL conditional = popupText && [pop[@"conditional"] boolValue];
         NSInteger need = [pop[@"needCost"] integerValue];
         if (conditional && !(cfg.allowDiamondSpend && need <= cfg.maxDiamondCost)) {
             // 条件红包未放行:关弹窗防挡屏,8s 内不再点挂件(防开→关死循环)
@@ -434,17 +453,54 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
         return;
     }
 
-    // 弹窗不在屏:刚抢完等结果动画/轮换(4s);条件红包跳过期(8s)内不重开
-    if (self.redpackGrabbedAt && [now timeIntervalSinceDate:self.redpackGrabbedAt] < 4.0) return;
+    // 挂件刚点过:给 Lynx 弹窗 3.5s 渲染时间,期间绝不重按挂件——09:09 实测:
+    // 1.2s 连点 5 次,弹窗(渲染慢)每次都被下一次点按 toggle 掉,始终起不来。
+    // 期间直接试精确「抢」(弹窗其实已开但标题是图片、文本探测不到的场景)。
+    if (self.redpackPendantWaitUntil &&
+        [now timeIntervalSinceDate:self.redpackPendantWaitUntil] < 3.5) {
+        if ([FudaiScan tapDiamondGrabButton]) {
+            self.redpackGrabbedAt = now;
+            self.redpackTries++;
+            [cfg bumpRedpack];
+        }
+        return;
+    }
+
+    // 弹窗不在屏:刚抢完等结果动画/轮换(4s),2s 后顺手关结果弹窗防挡屏;
+    // 条件红包跳过期(8s)内不重开
+    if (self.redpackGrabbedAt && [now timeIntervalSinceDate:self.redpackGrabbedAt] < 4.0) {
+        if ([now timeIntervalSinceDate:self.redpackGrabbedAt] > 2.0) {
+            [FudaiScan closeDiamondGrabPopup];
+        }
+        return;
+    }
     if (self.redpackSkipUntil && [now timeIntervalSinceDate:self.redpackSkipUntil] < 8.0) return;
     if (![snap[@"hasItem"] boolValue]) return;
+    if (self.redpackPendantTries >= 3) return;   // 点 3 次挂件弹窗都没起:本房红包放弃
     NSInteger cost = [snap[@"cost"] integerValue];
     if (self.redpackTries == 0 && cost > 0) {
         FuLogKey(@"发现红包(奖池 %ld 钻,免费直抢)", (long)cost);
     }
     if ([FudaiScan v2OpenDiamondRedpack]) {
+        self.redpackPendantTries++;
         self.redpackTries++;
+        self.redpackPendantWaitUntil = now;
     }
+}
+
+// 划走避让:红包弹窗在屏/刚点过抢/挂件等待期内不划走,预算 15s(自本房红包
+// 首次发现起),超时放行防卡死在没红包的房间。
+- (BOOL)redpackHoldSwipe {
+    if (![FudaiConfig shared].diamondRedpackAuto) return NO;
+    NSDate *now = [NSDate date];
+    if (self.redpackFirstSeenAt &&
+        [now timeIntervalSinceDate:self.redpackFirstSeenAt] > 15.0) return NO;
+    if ([FudaiScan diamondGrabPanelShowing]) return YES;
+    if ([FudaiScan diamondGrabExactViewPresent]) return YES;
+    if (self.redpackGrabbedAt && [now timeIntervalSinceDate:self.redpackGrabbedAt] < 4.0) return YES;
+    if (self.redpackPendantWaitUntil &&
+        [now timeIntervalSinceDate:self.redpackPendantWaitUntil] < 3.5) return YES;
+    return NO;
 }
 
 - (void)stepRoomScan {

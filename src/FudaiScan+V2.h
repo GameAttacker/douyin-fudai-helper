@@ -30,6 +30,8 @@
 + (BOOL)v2OpenDiamondRedpack;
 /// 点弹窗「抢」按钮(只认精确文本「抢」防误点弹幕;原生视图树 → H5 注入)
 + (BOOL)tapDiamondGrabButton;
+/// 视图级弹窗探测:精确「抢」大按钮(30~340pt)是否在窗口(弹窗标题是图片时的兜底信号)
++ (BOOL)diamondGrabExactViewPresent;
 /// 条件红包点「抢」后的确认框(「确认发送/送1枚人气票」)
 + (BOOL)tapDiamondGrabConfirm;
 /// 关闭跳过的条件红包弹窗(无障碍「关闭」)
