@@ -477,14 +477,12 @@ static BOOL FuHookMethod(Class cls, SEL sel, NSString *prefix, IMP newImp) {
     // HTSSmallRedEnvelopeView 的两个 setter——bindWith: 反编译实锤:
     //   [store currentShowingSmallRedEnvelope] → setRedEnvelope: + setStore:
     // 只要挂件绑定(有红包的房间必经),就能同时拿到 Store 实例和红包模型。
-    static id sRedEnvBoundView = nil;
     Class smallCls = objc_getClass("HTSSmallRedEnvelopeView");
     if (smallCls) {
         SEL storeSel = NSSelectorFromString(@"setStore:");
         Method m1 = class_getInstanceMethod(smallCls, storeSel);
         if (m1) {
             IMP hStore = imp_implementationWithBlock(^(id self, SEL cmd, id store) {
-                sRedEnvBoundView = self;
                 [FudaiScan noteRedEnvelopeStore:store];
                 ((void (*)(id, SEL, id))objc_msgSend)(self,
                     NSSelectorFromString(@"fudai_orig_setStore:"), store);
