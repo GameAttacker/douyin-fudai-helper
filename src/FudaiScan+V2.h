@@ -44,6 +44,8 @@
 
 /// 关闭跳过的条件红包弹窗(锚定「抢」按钮的卡片区,禁全局无障碍兜底)
 + (BOOL)closeDiamondGrabPopup;
+/// 弹窗卡片区域文本(精确「抢」锚定容器,条件判定可信来源;nil=未锚定到)
++ (NSString *)v2DiamondPopupCardText;
 /// 红包模型直读 dump(Store.currentShowingSmallRedEnvelope 等,boxId 探查;
 /// 无 Store 实例或模型返回 nil)
 + (NSString *)v2RedEnvelopeModelDump;

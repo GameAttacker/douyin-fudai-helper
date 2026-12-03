@@ -299,6 +299,8 @@ static BOOL sRedEnvHookApplied = NO;
 static NSInteger sRedEnvObservedReqType = -1;   // 手动抢观察到的 reqType(-1=未观察)
 static NSString *sRedEnvObservedBoxIds = nil;   // 手动抢观察到的 boxIds 描述
 static NSDate *sRedEnvObservedAt = nil;
+static id sRedEnvBoundModel = nil;              // 挂件绑定的红包模型(20:04 IDA 实锤:
+                                                // bindWith: 会 setRedEnvelope: + setStore:)
 
 // 换 IMP 前先把原实现挂到别名选择器上;别名已存在=已 hook 过,跳过防叠加。
 static BOOL FuHookMethod(Class cls, SEL sel, NSString *prefix, IMP newImp) {
@@ -470,39 +472,50 @@ static BOOL FuHookMethod(Class cls, SEL sel, NSString *prefix, IMP newImp) {
         }
     }
 
-    // Store 登记 fallback:componentMount 在多轮实测中从未触发(全程 store=0,
-    // 19:49 日志实锤),改 hook 两个必然经过的生命周期方法登记实例:
-    //   showRedEnvelopeViewWith:(0x228d0f48)=红包弹窗展示入口(开挂件/推流到达都会走)
-    //   updateRedenvelope:completion:(0x228d0fb4)=红包数据更新(IDA: 内部调
-    //     redEnvelopeDidFinish:,数据到达必经)。登记上 Store 后模型 dump/boxId
-    //     直读/reqType 学习才有数据源。
-    SEL showSel = NSSelectorFromString(@"showRedEnvelopeViewWith:");
-    Method sm = class_getInstanceMethod(storeCls, showSel);
-    if (sm) {
-        NSString *enc = [NSString stringWithUTF8String:method_getTypeEncoding(sm) ?: ""];
-        if ([enc hasPrefix:@"v@:"]) {
-            IMP hShow = imp_implementationWithBlock(^(id self, SEL cmd, id arg) {
-                [FudaiScan noteRedEnvelopeStore:self];
-                FuLog(@"[红包弹窗展示] arg=%@(store 已登记)", arg);
+    // Store 登记 fallback v2(20:04 IDA 归属仲裁):updateRedenvelope:completion:
+    // 属于 Fragment 不属于 Store,hook Store 永远不命中。改 hook 挂件视图
+    // HTSSmallRedEnvelopeView 的两个 setter——bindWith: 反编译实锤:
+    //   [store currentShowingSmallRedEnvelope] → setRedEnvelope: + setStore:
+    // 只要挂件绑定(有红包的房间必经),就能同时拿到 Store 实例和红包模型。
+    static id sRedEnvBoundView = nil;
+    Class smallCls = objc_getClass("HTSSmallRedEnvelopeView");
+    if (smallCls) {
+        SEL storeSel = NSSelectorFromString(@"setStore:");
+        Method m1 = class_getInstanceMethod(smallCls, storeSel);
+        if (m1) {
+            IMP hStore = imp_implementationWithBlock(^(id self, SEL cmd, id store) {
+                sRedEnvBoundView = self;
+                [FudaiScan noteRedEnvelopeStore:store];
                 ((void (*)(id, SEL, id))objc_msgSend)(self,
-                    NSSelectorFromString(@"fudai_orig_showRedEnvelopeViewWith:"), arg);
+                    NSSelectorFromString(@"fudai_orig_setStore:"), store);
             });
-            FuHookMethod(storeCls, showSel, @"fudai_orig", hShow);
+            FuHookMethod(smallCls, storeSel, @"fudai_orig", hStore);
+        }
+        SEL modelSel = NSSelectorFromString(@"setRedEnvelope:");
+        Method m2 = class_getInstanceMethod(smallCls, modelSel);
+        if (m2) {
+            IMP hModel = imp_implementationWithBlock(^(id self, SEL cmd, id model) {
+                sRedEnvBoundModel = model;
+                FuLog(@"[挂件绑定红包模型] %@", model);
+                ((void (*)(id, SEL, id))objc_msgSend)(self,
+                    NSSelectorFromString(@"fudai_orig_setRedEnvelope:"), model);
+            });
+            FuHookMethod(smallCls, modelSel, @"fudai_orig", hModel);
         }
     }
-    SEL updSel = NSSelectorFromString(@"updateRedenvelope:completion:");
-    Method um = class_getInstanceMethod(storeCls, updSel);
-    if (um) {
-        NSString *enc = [NSString stringWithUTF8String:method_getTypeEncoding(um) ?: ""];
-        if ([enc rangeOfString:@"@@"].location != NSNotFound) {
-            IMP hUpd = imp_implementationWithBlock(^(id self, SEL cmd, id arg, id comp) {
-                [FudaiScan noteRedEnvelopeStore:self];
+    // Fragment.updateRedenvelope:completion:(0x228d0fb4,归属仲裁实锤在 Fragment)
+    Class fragCls = objc_getClass("IESLiveRedEnvelopeFragment");
+    if (fragCls) {
+        SEL fuSel = NSSelectorFromString(@"updateRedenvelope:completion:");
+        Method m3 = class_getInstanceMethod(fragCls, fuSel);
+        if (m3) {
+            IMP hFu = imp_implementationWithBlock(^(id self, SEL cmd, id arg, id comp) {
                 FuLog(@"[红包数据更新] arg=%@", arg);
                 ((void (*)(id, SEL, id, id))objc_msgSend)(self,
                     NSSelectorFromString(@"fudai_orig_updateRedenvelope:completion:"),
                     arg, comp);
             });
-            FuHookMethod(storeCls, updSel, @"fudai_orig", hUpd);
+            FuHookMethod(fragCls, fuSel, @"fudai_orig", hFu);
         }
     }
 
@@ -573,6 +586,9 @@ static BOOL FuHookMethod(Class cls, SEL sel, NSString *prefix, IMP newImp) {
             } @catch (NSException *e) { }
         }
     }
+    // ①' hook 捕获的绑定模型(挂件 setRedEnvelope:,最新鲜)
+    NSString *bid0 = boxOf(sRedEnvBoundModel);
+    if (bid0) return bid0;
     // ② 挂件视图模型(HTSSmallRedEnvelopeView._redEnvelope)
     SEL viewSel = NSSelectorFromString(@"smallRedEnvelopeView");
     id frag = [self currentRedEnvelopeFragment];
@@ -586,6 +602,12 @@ static BOOL FuHookMethod(Class cls, SEL sel, NSString *prefix, IMP newImp) {
         } @catch (NSException *e) { }
     }
     return nil;
+}
+
+// 挂件绑定的红包模型(HTSSmallRedEnvelopeView.setRedEnvelope: hook 捕获,
+// 供模型 dump;nil=尚未绑定)
++ (id)currentBoundRedEnvelopeModel {
+    return sRedEnvBoundModel;
 }
 
 + (void)noteRedEnvelopeFragment:(id)fragment {

@@ -192,6 +192,7 @@ extern BOOL FuIsOwnChrome(UIView *view);
 + (void)noteRedEnvelopeAPI:(id)api;
 + (NSArray *)registeredRedEnvelopeAPIs;
 + (NSArray *)registeredRedEnvelopeStores;
++ (id)currentBoundRedEnvelopeModel;
 /// 红包原生领取链路运行时惰性 hook(引擎每拍调用;两个类都加载后 hook 一次)。
 /// 替代 Logos %hook(HTS framework 晚于 %ctor 加载导致 Logos hook 落空)。
 + (void)ensureRedEnvelopeRuntimeHooks;

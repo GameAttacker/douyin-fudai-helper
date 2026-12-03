@@ -527,8 +527,9 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     self.redpackPopupWasShowing = popupVisible;
     if (popupVisible) {
         NSDictionary *pop = [FudaiScan v2DiamondPopupSnapshot];
-        // 条件判定只有文本可见时才可靠(人气红包/送人气票/需N钻都是文本)
-        BOOL conditional = popupText && [pop[@"conditional"] boolValue];
+        // 条件判定已改为弹窗卡片区域锚定(20:04 实测整屏文本被弹幕「送人气票」
+        // 污染,把免费弹窗当条件红包关掉)。卡片判定可信,不再要求 popupText 门。
+        BOOL conditional = [pop[@"conditional"] boolValue];
         NSInteger need = [pop[@"needCost"] integerValue];
         if (conditional && !(cfg.allowDiamondSpend && need <= cfg.maxDiamondCost)) {
             // 条件红包未放行:关弹窗,轮换下一个挂件(16:23 实测一房 3 个红包,

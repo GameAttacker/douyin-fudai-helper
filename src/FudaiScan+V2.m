@@ -320,6 +320,54 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
 
 // 弹窗条件快照:人气红包(需送人气票+按钮下方「需N钻」)是条件红包,由花钻开关控制;
 // 免费红包(【xx】的红包,大「抢」按钮)无条件直抢。
+// 弹窗卡片区域文本(条件判定的可信来源)。20:04 实测教训:整屏文本包含弹幕
+// 「川娃送人气票」,把免费红包弹窗误判成条件红包,引擎反而把用户手动开的弹窗
+// 关掉了。锚定精确「抢」视图 → 向上找弹窗容器(宽 ≥50% 屏)→ 只收集容器内文本。
++ (NSString *)v2DiamondPopupCardText {
+    UIWindow *win = [FudaiScan keyWindow];
+    if (!win) return nil;
+    CGFloat W = win.bounds.size.width;
+    __block UIView *grab = nil;
+    [FudaiScan walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+        CGFloat w = view.bounds.size.width, h = view.bounds.size.height;
+        if (w < 30 || w > 340 || h < 30 || h > 340) return;
+        NSString *t = [[FudaiScan textOfView:view]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([t isEqualToString:@"抢"]) { grab = view; *stop = YES; }
+    }];
+    if (!grab) return nil;
+    UIView *container = grab;
+    for (NSInteger i = 0; i < 8 && container.superview; i++) {
+        UIView *p = container.superview;
+        CGFloat pw = p.bounds.size.width, ph = p.bounds.size.height;
+        if (pw >= W * 0.5 && ph >= 150) { container = p; break; }
+        container = p;
+    }
+    if (container.bounds.size.width < W * 0.5) return nil;   // 没找到大容器,放弃
+    NSMutableSet *seen = [NSMutableSet set];
+    NSMutableString *out = [NSMutableString string];
+    [FudaiScan walkFrom:container block:^(UIView *view, NSInteger depth, BOOL *stop) {
+        if (depth > 14) return;
+        NSString *t = [FudaiScan textOfView:view];
+        if (!t.length) return;
+        // 父视图会带出子视图文本,去重后只保留增量
+        NSArray *parts = [t componentsSeparatedByCharactersInSet:
+                          [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        for (NSString *p in parts) {
+            NSString *q = [p stringByTrimmingCharactersInSet:
+                           [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (q.length && ![seen containsObject:q] && seen.count < 40) {
+                [seen addObject:q];
+                [out appendFormat:@"%@ ", q];
+            }
+        }
+        if (out.length > 600) *stop = YES;
+    }];
+    NSString *res = [out stringByTrimmingCharactersInSet:
+                     [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return res.length ? res : nil;
+}
+
 + (NSDictionary *)v2DiamondPopupSnapshot {
     NSString *joined = [FudaiScan joinedTextsLimit:80] ?: @"";
     // 13:11:04 实测:Lynx 文本渐进渲染,「红包+随机开奖」先上屏,人气红包标题/
@@ -329,23 +377,36 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
         regularExpressionWithPattern:@"需\\s*([0-9]{1,3})\\s*钻" options:0 error:nil];
     NSInteger need = 0;
     BOOL needSeen = NO;
-    for (NSTextCheckingResult *m in [re matchesInString:joined options:0
-                                  range:NSMakeRange(0, joined.length)]) {
+    // 条件判定文本来源分级:① 弹窗卡片区域(精确「抢」锚定容器,最可信)
+    // ② 整屏文本仅当「红包+随机开奖」已在屏(弹窗正文特征,弹幕不会凑齐)
+    //    ——裸「人气票」子串不再参与判定(20:04 弹幕「川娃送人气票」误报根源)
+    NSString *card = [self v2DiamondPopupCardText];
+    NSString *basis = card ?: joined;
+    for (NSTextCheckingResult *m in [re matchesInString:basis options:0
+                                  range:NSMakeRange(0, basis.length)]) {
         if ([m numberOfRanges] >= 2) {
-            need = [[joined substringWithRange:[m rangeAtIndex:1]] integerValue];
+            need = [[basis substringWithRange:[m rangeAtIndex:1]] integerValue];
             needSeen = YES;
             break;
         }
     }
-    BOOL conditional = needSeen ||
-                       [joined rangeOfString:@"人气红包"].location != NSNotFound ||
-                       [joined rangeOfString:@"人气票"].location != NSNotFound;
+    BOOL conditional;
+    if (card) {
+        conditional = needSeen ||
+                      [card rangeOfString:@"人气红包"].location != NSNotFound ||
+                      [card rangeOfString:@"人气票"].location != NSNotFound;
+    } else {
+        BOOL popupBody = [self diamondGrabPanelShowing];
+        conditional = popupBody && (needSeen ||
+                      [joined rangeOfString:@"人气红包"].location != NSNotFound);
+    }
     if (conditional && need <= 0) {
         need = 1;  // 解析不到也按最低 1 钻计,防 0 钻误放行
     }
     return @{@"showing": @(conditional ?: [self diamondGrabPanelShowing]),
              @"conditional": @(conditional), @"needCost": @(need),
-             @"text": ([joined length] > 150 ? [joined substringToIndex:150] : joined)};
+             @"cardScoped": @(card != nil),
+             @"text": ([basis length] > 150 ? [basis substringToIndex:150] : basis)};
 }
 
 // 红包挂件定位。IDA 实锤:HTSLiveRedpackActivityInfo 是 0 方法 0 ivar 的运行时
@@ -559,6 +620,25 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
 // 每房 dump 一次,确认模型字段后即可绕 UI 直调领取 API(原生直抢最后一块拼图)。
 + (NSString *)v2RedEnvelopeModelDump {
     NSMutableString *out = [NSMutableString string];
+    // hook 捕获的绑定模型(挂件 setRedEnvelope:;20:04 IDA 实锤 bindWith: 必经)
+    id bound = [FudaiScan currentBoundRedEnvelopeModel];
+    if (bound) {
+        [out appendFormat:@"bound<%@>={", NSStringFromClass([bound class])];
+        BOOL first = YES;
+        for (NSString *k in @[@"boxId", @"envelopeId", @"envelope_id", @"boxStatus",
+                              @"status", @"type", @"reqType", @"diamondCount",
+                              @"diamond_count", @"totalDiamond", @"remainTime",
+                              @"redpacketId", @"Id"]) {
+            @try {
+                id v = [bound valueForKey:k];
+                if (v) {
+                    [out appendFormat:@"%@%@=%@", first ? @"" : @" ", k, v];
+                    first = NO;
+                }
+            } @catch (NSException *e) { }
+        }
+        [out appendString:@"}\n"];
+    }
     for (id store in [FudaiScan registeredRedEnvelopeStores]) {
         [out appendFormat:@"<%@> ", NSStringFromClass([store class])];
         for (NSString *sel in @[@"currentShowingSmallRedEnvelope", @"currentShowingRedEnvelope",
