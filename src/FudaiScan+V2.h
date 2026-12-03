@@ -19,9 +19,21 @@
 /// diamondCost / unknown / drawn / ordered / conditionText
 + (NSDictionary *)v2LotterySnapshot;
 
-/// 当前房间是否有钻石红包/钻石福袋。「价值N钻」是主播发的奖池奖励(免费直抢),
-/// 不是花费;cost 仅作日志展示。nativeStatus: 2未开 3已开 4耗尽 5过期
+/// 当前房间是否有钻石红包/人气红包。检测:①hook 命中的原生挂件 ②文本「红包」
+/// +「N钻」(挂件特征,HTSLiveRedpackActivityInfo 系 Lynx 渲染,hook 不到) ③弹窗在屏。
+/// 「价值N钻」是奖池奖励不是花费;popupShowing=YES 时弹窗已在屏。
 + (NSDictionary *)v2DiamondRedpackSnapshot;
+
+/// 红包弹窗条件快照:showing / conditional(人气红包,需送人气票) / needCost(「需N钻」)
++ (NSDictionary *)v2DiamondPopupSnapshot;
+/// 打开红包弹窗:原生挂件按钮 → 文本定位挂件(上部小视图) → 文本入口(1.2s 节流)
++ (BOOL)v2OpenDiamondRedpack;
+/// 点弹窗「抢」按钮(只认精确文本「抢」防误点弹幕;原生视图树 → H5 注入)
++ (BOOL)tapDiamondGrabButton;
+/// 条件红包点「抢」后的确认框(「确认发送/送1枚人气票」)
++ (BOOL)tapDiamondGrabConfirm;
+/// 关闭跳过的条件红包弹窗(无障碍「关闭」)
++ (BOOL)closeDiamondGrabPopup;
 
 /// 红包原生元素登记(hook AWEPlayInteractionPineappleRedPacketElement 后调用)
 + (void)noteRedPacketElement:(id)element;
@@ -43,11 +55,6 @@
 /// 点加入粉丝团(入口 + 二次确认),钻石花费由引擎按开关/上限预先判定
 + (BOOL)v2JoinFansClub;
 
-/// 抢钻石红包(两阶段,引擎每拍调,靠状态自然推进):
-/// 弹窗在屏 → 精确点「抢」(原生视图树精确匹配 → H5 注入);
-/// 弹窗未开 → 点原生挂件按钮开弹窗(1.2s 节流) → 文本入口兜底。
-/// 「价值N钻」是奖池奖励,免费直抢,无需任何条件。
-+ (BOOL)v2GrabDiamondRedpack;
 /// 原生红包按钮(已 hook 登记的元素)
 + (UIView *)v2RedpackNativeButton;
 
