@@ -214,6 +214,38 @@ static BOOL fuDanmakuInferAllowed = NO;
 // 误判「不在直播间」→ 引擎离开房间 → 开奖等待作废 + 同一福袋重复发口令。
 static NSMutableArray *sLotteryFragments = nil;
 
+// 直播间红包 Fragment 登记(Tweak.x hook IESLiveRedEnvelopeFragment,12-03 IDA 实锤)。
+// IESLiveRedEnvelopeFragment 持有:
+//   smallRedEnvelopeView —— 挂件原生视图(其类链上 LynxBaseView.onTapped 是点击处理器,
+//                           直调 = 真人点击,09:32 实测合成触摸点挂件弹窗起不来)
+//   envelopeShowing      —— 大红包弹窗在屏标志,比文本探测可靠
+static NSMutableArray *sRedEnvelopeFragments = nil;
+
++ (void)noteRedEnvelopeFragment:(id)fragment {
+    if (!fragment) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sRedEnvelopeFragments = [NSMutableArray array]; });
+    @try {
+        if (![fragment isKindOfClass:objc_getClass("IESLiveRedEnvelopeFragment")]) return;
+        if (![sRedEnvelopeFragments containsObject:fragment]) {
+            [sRedEnvelopeFragments insertObject:fragment atIndex:0];   // 最新的排最前
+            if (sRedEnvelopeFragments.count > 4) [sRedEnvelopeFragments removeLastObject];
+            FuLog(@"已登记红包Fragment实例(共 %lu 个)", (unsigned long)sRedEnvelopeFragments.count);
+        }
+    } @catch (NSException *e) { }
+}
+
++ (void)forgetRedEnvelopeFragment:(id)fragment {
+    @try { [sRedEnvelopeFragments removeObject:fragment]; } @catch (NSException *e) { }
+}
+
++ (id)currentRedEnvelopeFragment {
+    for (id f in sRedEnvelopeFragments ?: @[]) {
+        return f;   // 列表首 = 最新登记(componentUnmount 已清旧房间)
+    }
+    return nil;
+}
+
 // 开奖事件时间戳(Tweak.x hook IESLiveLotteryActionMethodImpl 记录):
 // JSB type=get_result_extra_info 精确出现在开奖时刻,是比数据模型 realDrawTime
 // 更可靠的开奖信号(16:46 实测开奖后 drawn 恒 NO,引擎在阶段A空等 2.7 分钟)。

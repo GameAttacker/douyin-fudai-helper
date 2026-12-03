@@ -85,6 +85,26 @@
 
 %end
 
+// 直播间红包 Fragment 登记(12-03 IDA 实锤:IESLiveRedEnvelopeFragment,69 方法):
+//   smallRedEnvelopeView —— 挂件原生视图(类链 IESLiveRedEnvelopeLynxBaseView,
+//                           其 onTapped(0x228d379c) 是点击处理器,转发 self.action 回调,
+//                           直调 = 真人点击挂件,不依赖合成触摸命中 Lynx)
+//   envelopeShowing      —— 大红包弹窗在屏标志
+// 09:32 实测合成触摸点挂件 5 次弹窗起不来 → 改走直调 onTapped。
+%hook IESLiveRedEnvelopeFragment
+
+- (void)componentMount {
+    %orig;
+    [FudaiScan noteRedEnvelopeFragment:(id)self];
+}
+
+- (void)componentUnmount {
+    [FudaiScan forgetRedEnvelopeFragment:(id)self];
+    %orig;
+}
+
+%end
+
 %hook IESLiveLotteryActionMethodImpl
 
 - (void)callWithParamModel:(id)param completionHandler:(id)handler {

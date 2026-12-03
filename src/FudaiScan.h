@@ -180,5 +180,8 @@ extern BOOL FuIsOwnChrome(UIView *view);
 /// 登记/移除福袋 Fragment 实例(切房时移除,防止旧房间福袋残留)
 + (void)noteLotteryFragment:(id)fragment;
 + (void)forgetLotteryFragment:(id)fragment;
+/// 登记/移除直播间红包 Fragment 实例(IESLiveRedEnvelopeFragment,持有挂件视图+弹窗标志)
++ (void)noteRedEnvelopeFragment:(id)fragment;
++ (void)forgetRedEnvelopeFragment:(id)fragment;
 
 @end
