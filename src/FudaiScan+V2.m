@@ -322,20 +322,26 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
 // 免费红包(【xx】的红包,大「抢」按钮)无条件直抢。
 + (NSDictionary *)v2DiamondPopupSnapshot {
     NSString *joined = [FudaiScan joinedTextsLimit:80] ?: @"";
-    BOOL conditional = [joined rangeOfString:@"人气红包"].location != NSNotFound ||
-                       [joined rangeOfString:@"人气票"].location != NSNotFound;
+    // 13:11:04 实测:Lynx 文本渐进渲染,「红包+随机开奖」先上屏,人气红包标题/
+    // 人气票晚 2s 才到 → 弹窗先被当免费红包点了一次「抢」。补特征:「需N钻」
+    // 一出现即视为条件红包(免费红包只写「价值N钻」,绝不写「需N钻」)。
+    NSRegularExpression *re = [NSRegularExpression
+        regularExpressionWithPattern:@"需\\s*([0-9]{1,3})\\s*钻" options:0 error:nil];
     NSInteger need = 0;
-    if (conditional) {
-        NSRegularExpression *re = [NSRegularExpression
-            regularExpressionWithPattern:@"需\\s*([0-9]{1,3})\\s*钻" options:0 error:nil];
-        NSArray *ms = [re matchesInString:joined options:0 range:NSMakeRange(0, joined.length)];
-        need = 1;  // 解析不到也按最低 1 钻计,防 0 钻误放行
-        for (NSTextCheckingResult *m in ms) {
-            if ([m numberOfRanges] >= 2) {
-                need = [[joined substringWithRange:[m rangeAtIndex:1]] integerValue];
-                break;
-            }
+    BOOL needSeen = NO;
+    for (NSTextCheckingResult *m in [re matchesInString:joined options:0
+                                  range:NSMakeRange(0, joined.length)]) {
+        if ([m numberOfRanges] >= 2) {
+            need = [[joined substringWithRange:[m rangeAtIndex:1]] integerValue];
+            needSeen = YES;
+            break;
         }
+    }
+    BOOL conditional = needSeen ||
+                       [joined rangeOfString:@"人气红包"].location != NSNotFound ||
+                       [joined rangeOfString:@"人气票"].location != NSNotFound;
+    if (conditional && need <= 0) {
+        need = 1;  // 解析不到也按最低 1 钻计,防 0 钻误放行
     }
     return @{@"showing": @(conditional ?: [self diamondGrabPanelShowing]),
              @"conditional": @(conditional), @"needCost": @(need),

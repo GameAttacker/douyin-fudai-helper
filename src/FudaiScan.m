@@ -1491,7 +1491,18 @@ static NSString *FuCondText(id cond) {
                 }
             }
             if (code.length >= 2) {
-                FuLog(@"口令提取:「%@」← 模式 %@", code, pattern);
+                // 13:10:55 实测:参与阶段每拍(0.24s)都提取一次口令,同一结果
+                // 5 秒刷 20 行「口令提取:…」。同口令 8s 内只报一次。
+                static NSString *lastLoggedCode = nil;
+                static NSDate *lastLoggedAt = nil;
+                BOOL dup = lastLoggedCode && [lastLoggedCode isEqualToString:code] &&
+                           lastLoggedAt &&
+                           [[NSDate date] timeIntervalSinceDate:lastLoggedAt] < 8.0;
+                if (!dup) {
+                    FuLog(@"口令提取:「%@」← 模式 %@", code, pattern);
+                    lastLoggedCode = code;
+                    lastLoggedAt = [NSDate date];
+                }
                 return code;
             }
         }

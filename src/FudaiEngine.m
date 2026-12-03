@@ -719,12 +719,18 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     // 快照会是 剩余=-1/口令=0/条件全空。旧逻辑把它误判成「无条件福袋」直接进参与,
     // 于是一路盲点参与按钮;几秒后数据才到(日志里 11:20:47 才读出「单四质量局」口令),
     // 但引擎已不会回头发口令。这里等数据填齐再判,超时仍未就绪则划走,绝不盲点。
+    // 13:10:55 实测二轮根因:剩余=-1(房里根本没有进行中的福袋)时,可见文本里
+    // 「弹幕」标签与相邻评论会被「弹幕xxx」正则误提为口令(如「压压惊」),
+    // codeText 非空把旧闸门骗过 → 真实发出观众随口说的评论 + 打开「发起福袋」
+    // 创建面板。规则收紧:codeText/code 不再参与就绪判定(它可能是公屏噪音),
+    // 剩余秒没填齐且模型条件也为空 → 一律视为未就绪。真实福袋的剩余秒实测
+    // 秒级填齐(181/399/170),填不齐说明没有可参与的福袋,等到超时划走。
     BOOL noData = [snap[@"remain"] integerValue] < 0 &&
-                  ![snap[@"codeText"] length] && ![snap[@"conditionText"] length] &&
-                  ![snap[@"code"] boolValue] && ![snap[@"follow"] boolValue] &&
+                  ![snap[@"conditionText"] length] &&
+                  ![snap[@"follow"] boolValue] &&
                   ![snap[@"share"] boolValue] && ![snap[@"fansClub"] boolValue] &&
                   ![snap[@"unknown"] boolValue];
-    if (noData && [snap[@"hasModel"] boolValue]) {
+    if (noData) {   // hasModel 与「仅浮标可见」两种进 Analyze 的路径都要等数据
         if (!self.dataReadySince) self.dataReadySince = [NSDate date];
         NSTimeInterval waited = [[NSDate date] timeIntervalSinceDate:self.dataReadySince];
         NSTimeInterval maxWait = MAX(cfg.bagDetectDelaySec, 5);
