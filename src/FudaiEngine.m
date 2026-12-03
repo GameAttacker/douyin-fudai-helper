@@ -76,6 +76,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 @property (assign, nonatomic) BOOL clearedWakeDone;     // 本房是否已做过清屏唤醒(避免反复点画面)
 
 @property (strong, nonatomic) NSDate *drawWaitUntil;   // 开奖后等待截止(阶段B) / 等开奖安全网(阶段A)
+@property (strong, nonatomic) NSDate *drawRemainNilSince; // 等开奖期倒计时连续读不到的起点(模型失效检测)
 @property (assign, nonatomic) BOOL awaitingDraw;       // YES=阶段A等开奖(倒计时读官方实时) NO=阶段B开奖后等待
 @property (strong, nonatomic) NSDate *notLiveSince;    // 连续"非直播间"起点(leaveRoom 防抖)
 @property (copy, nonatomic) NSString *lastJoinLid;     // 最近参与福袋身份三分量(跨房间保留,防误判换房后重复发口令)
@@ -618,16 +619,18 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     }
     // 16:30 实测:误判换房(误离开又进房)后,同一福袋 ordered 尚未刷成 1,
     // 又发了一遍口令(评论重复刷屏)。记住最近参与的签名,3 分钟内命中同一福袋
-    // → 不再发口令,直接等开奖。签名跨房间保留(enterRoom 不清)。
+    // → 不再发口令。签名跨房间保留(enterRoom 不清)。
+    // 22:54 实测修正:签名命中不再直接跳开奖等待——不同房间的模板福袋
+    // (同口令/同条件/lotteryId 空)会撞车,未参与就进等开奖,在没有福袋的
+    // 房间空等 620s。降级为「只抑制口令重发」:预设 sentCode 后继续正常
+    // 参与流程;真是同一福袋时 ordered 很快读成 1,参与流程第一步即收口;
+    // 撞车的新福袋正常尝试参与;幽灵模型房间由参与 20s 熔断划走。
     {
         if (self.lastJoinAt &&
             [[NSDate date] timeIntervalSinceDate:self.lastJoinAt] < 180.0 &&
             [self snapshotSameAs:snap lid:self.lastJoinLid cond:self.lastJoinCond code:self.lastJoinCode]) {
-            FuLog(@"本福袋近期已参与过(签名命中,防口令重复),直接等开奖");
-            self.roundHandled = YES;
-            self.roundJoined = YES;
-            [self beginDrawWait];
-            return;
+            FuLog(@"签名命中近期参与过的福袋:抑制口令重发,继续正常参与");
+            if (self.lastJoinCode.length) self.sentCode = self.lastJoinCode;
         }
     }
 
@@ -789,6 +792,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     // 以数据模型 realDrawTime/福袋消失为开奖信号;drawWaitUntil 此时只作安全网。
     self.drawWaitUntil = [[NSDate date] dateByAddingTimeInterval:620.0]; // 比只抢500s上限多2分钟的兜底
     self.awaitingDraw = YES;
+    self.drawRemainNilSince = nil;
     self.drawReported = NO;
     self.lastWaitRemain = 0;    // 清倒计时回跳检测基准
     self.stage = FuV2StageDrawWait;
@@ -847,10 +851,34 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
         // 单靠事件会把没开完奖的房间提前送进阶段B划走。
         BOOL drawFired = drawn || ([FudaiScan drawEventRecently:8.0] && remainNow <= 3);
         if (!drawFired) {
+            // 纠偏守卫:本房从未参与过(roundJoined=NO 且参与计数 0)却处于等开奖,
+            // 必是旧签名捷径/幽灵模型误入——开奖永远等不到,立即换房
+            // (22:54 实测在没有福袋的房间空等 4 分钟+)。
+            if (!self.roundJoined && self.joinedInRoom == 0) {
+                FuLog(@"未参与本房福袋却处于开奖等待(误入),换房纠偏");
+                self.awaitingDraw = NO;
+                self.drawWaitUntil = nil;
+                self.drawRemainNilSince = nil;
+                [self swipeAway:@"误入开奖等待(本房未参与)"];
+                return;
+            }
             if (remainNow > 0) {
+                self.drawRemainNilSince = nil;
                 [self logCountdown:[NSString stringWithFormat:@"等开奖(官方倒计时 %lds)", (long)remainNow]
                             remain:remainNow];
             } else {
+                // 倒计时连续 90s 读不到且未开奖:数据模型疑似失效(幽灵模型),
+                // 90s 足够覆盖开奖瞬间 remain=0 的正常间隙。
+                if (!self.drawRemainNilSince) self.drawRemainNilSince = [NSDate date];
+                NSTimeInterval nilFor = [[NSDate date] timeIntervalSinceDate:self.drawRemainNilSince];
+                if (nilFor > 90.0) {
+                    FuLog(@"等开奖 %.0fs 读不到倒计时且未开奖,模型疑似失效,换房", nilFor);
+                    self.awaitingDraw = NO;
+                    self.drawWaitUntil = nil;
+                    self.drawRemainNilSince = nil;
+                    [self swipeAway:@"等开奖倒计时长期未读到(模型疑似失效)"];
+                    return;
+                }
                 [self logCountdown:@"等开奖(倒计时暂未读到,继续等待)" remain:999];
             }
             // 安全网:等开奖最多 620s,超时强制划走(数据模型卡死兜底)
