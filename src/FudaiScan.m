@@ -470,6 +470,42 @@ static BOOL FuHookMethod(Class cls, SEL sel, NSString *prefix, IMP newImp) {
         }
     }
 
+    // Store 登记 fallback:componentMount 在多轮实测中从未触发(全程 store=0,
+    // 19:49 日志实锤),改 hook 两个必然经过的生命周期方法登记实例:
+    //   showRedEnvelopeViewWith:(0x228d0f48)=红包弹窗展示入口(开挂件/推流到达都会走)
+    //   updateRedenvelope:completion:(0x228d0fb4)=红包数据更新(IDA: 内部调
+    //     redEnvelopeDidFinish:,数据到达必经)。登记上 Store 后模型 dump/boxId
+    //     直读/reqType 学习才有数据源。
+    SEL showSel = NSSelectorFromString(@"showRedEnvelopeViewWith:");
+    Method sm = class_getInstanceMethod(storeCls, showSel);
+    if (sm) {
+        NSString *enc = [NSString stringWithUTF8String:method_getTypeEncoding(sm) ?: ""];
+        if ([enc hasPrefix:@"v@:"]) {
+            IMP hShow = imp_implementationWithBlock(^(id self, SEL cmd, id arg) {
+                [FudaiScan noteRedEnvelopeStore:self];
+                FuLog(@"[红包弹窗展示] arg=%@(store 已登记)", arg);
+                ((void (*)(id, SEL, id))objc_msgSend)(self,
+                    NSSelectorFromString(@"fudai_orig_showRedEnvelopeViewWith:"), arg);
+            });
+            FuHookMethod(storeCls, showSel, @"fudai_orig", hShow);
+        }
+    }
+    SEL updSel = NSSelectorFromString(@"updateRedenvelope:completion:");
+    Method um = class_getInstanceMethod(storeCls, updSel);
+    if (um) {
+        NSString *enc = [NSString stringWithUTF8String:method_getTypeEncoding(um) ?: ""];
+        if ([enc rangeOfString:@"@@"].location != NSNotFound) {
+            IMP hUpd = imp_implementationWithBlock(^(id self, SEL cmd, id arg, id comp) {
+                [FudaiScan noteRedEnvelopeStore:self];
+                FuLog(@"[红包数据更新] arg=%@", arg);
+                ((void (*)(id, SEL, id, id))objc_msgSend)(self,
+                    NSSelectorFromString(@"fudai_orig_updateRedenvelope:completion:"),
+                    arg, comp);
+            });
+            FuHookMethod(storeCls, updSel, @"fudai_orig", hUpd);
+        }
+    }
+
     sRedEnvHookApplied = YES;
     FuLog(@"红包原生链路hook完成(store=%d api=%d/%d/%d)",
           a, b, c, (d ? 1 : 0) + (e ? 1 : 0));

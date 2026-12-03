@@ -427,6 +427,21 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
             if (area < bestArea) { bestArea = area; exact = view; }
         }];
         if (exact) {
+            // 19:49 实测(合成触摸对弹窗「抢」零响应):v3 坐标派发依然打不进 Lynx
+            // JS 命中测试。挂件能开是因为我们直调了 onTapped——弹窗的「抢」同样是
+            // Lynx 组件,若它自身/祖先(LynxBaseView 族)响应 onTapped,直接调语义
+            // 动作,彻底绕过触摸命中。
+            SEL tappedSel = NSSelectorFromString(@"onTapped");
+            UIView *probe = exact;
+            for (NSInteger i = 0; i < 6 && probe; i++) {
+                if ([probe respondsToSelector:tappedSel]) {
+                    FuLog(@"直调 Lynx 抢视图 onTapped(%@,经 %d 层)",
+                          NSStringFromClass([probe class]), (int)i);
+                    ((void (*)(id, SEL))objc_msgSend)(probe, tappedSel);
+                    return YES;
+                }
+                probe = probe.superview;
+            }
             // 关键:按「抢」候选的屏幕坐标中心,从窗口 hitTest 命中真实视图再
             // 合成触摸。FuSynthesizeTap 的 _locationInWindow 是 Lynx JS 命中测试的
             // 唯一依据——直接 tap 视图会把它设为 _view,坐标却是容器中心,JS 收到

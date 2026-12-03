@@ -105,6 +105,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 @property (assign, nonatomic) BOOL redpackGiveUpLogged;        // 放弃诊断只打一次
 @property (assign, nonatomic) NSDate *redpackFirstSeenAt;      // 本房红包首次发现(划走避让 15s 预算起点)
 @property (assign, nonatomic) BOOL redpackPopupWasShowing;     // 上一拍红包弹窗在屏(收起瞬间报一次抢完总结)
+@property (assign, nonatomic) NSInteger redpackGrabNoResp;     // 连续点「抢」无响应计数(4 次=假弹窗/空弹窗,熔断转挂件)
 @property (assign, nonatomic) NSInteger redpackPendantIndex;   // 当前轮换的红包挂件(0 起,16:23 实测一房多红包)
 @property (assign, nonatomic) BOOL redpackExhausted;           // 本房红包挂件全部为条件红包(轮换完毕,放行划走)
 @property (assign, nonatomic) NSDate *redpackRotateAt;         // 上次条件红包轮换时刻(2.5s 防抖,防每拍 index++)
@@ -340,6 +341,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     self.redpackGiveUpLogged = NO;
     self.redpackFirstSeenAt = nil;
     self.redpackPopupWasShowing = NO;
+    self.redpackGrabNoResp = 0;
     self.redpackPendantIndex = 0;
     self.redpackExhausted = NO;
     self.redpackRotateAt = nil;
@@ -519,6 +521,9 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
                  (long)[FudaiScan registeredRedEnvelopeStores].count,
                  d ? [NSString stringWithFormat:@"\n%@", d] : @"");
     }
+    if (popupVisible && !self.redpackPopupWasShowing) {
+        self.redpackGrabNoResp = 0;   // 新弹窗出现,重置无响应计数
+    }
     self.redpackPopupWasShowing = popupVisible;
     if (popupVisible) {
         NSDictionary *pop = [FudaiScan v2DiamondPopupSnapshot];
@@ -572,6 +577,20 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
         // 点过「抢」2.5s 内不重复点(09:32 实测 1s 内连点两次);等结果页/轮换
         if (self.redpackGrabbedAt &&
             [now timeIntervalSinceDate:self.redpackGrabbedAt] < 2.5) return;
+        // 19:49 实测熔断:点「抢」派发了但弹窗始终无反应(假弹窗=屏上恒在的
+        // 91×91「抢」Lynx 视图,让引擎一直以为弹窗开着、从不走开挂件分支——
+        // 这就是「红包为什么不像福袋那样点开」的根因)。连续 4 次无响应 →
+        // 关窗并放行到挂件开启路径。
+        if (self.redpackGrabNoResp >= 4) {
+            FuLog(@"点「抢」%ld 次弹窗无响应,疑似假弹窗/空弹窗,关闭转挂件路径",
+                  (long)self.redpackGrabNoResp);
+            [FudaiScan closeDiamondGrabPopup];
+            self.redpackGrabNoResp = 0;
+            self.redpackGrabbedAt = now;          // 2.5s 冷却,防下拍立刻重开
+            self.redpackPendantWaitUntil = nil;   // 清等待窗,允许开挂件
+            self.redpackTries++;
+            return;
+        }
         // 原生直抢优先(自学习:手动抢一次拿到 reqType 后启用;boxId 直读
         // Store.currentShowingSmallRedEnvelope / 挂件 _redEnvelope 模型)。
         // 失败或不可用时回落 UI 通道点「抢」。
@@ -587,6 +606,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
         if ([FudaiScan tapDiamondGrabButton]) {
             self.redpackGrabbedAt = now;
             self.redpackGrabCount++;
+            self.redpackGrabNoResp++;   // 弹窗仍在屏才会走到这里,派发一次计一次
             self.redpackTries++;
             [cfg bumpRedpack];   // 每次真实点「抢」计一次(多红包轮换各计各的)
             // 10:44 诊断:连点 3 次弹窗仍在 → 打弹窗文本快照,定位是「抢」没命中
