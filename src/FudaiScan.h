@@ -100,15 +100,6 @@ extern BOOL FuIsOwnChrome(UIView *view);
 /// 近 windowSec 秒内出现过开奖事件(权威开奖信号,快照 realDrawTime 可能滞后不置位)
 + (BOOL)drawEventRecently:(NSTimeInterval)windowSec;
 
-/// 免费红包(粉丝团/口令红包挂件,IDA: AWEPlayInteractionLeftFansRedpacketElement)登记/清理
-+ (void)noteFreeRedPacketElement:(id)element;
-+ (void)forgetFreeRedPacketElement:(id)element;
-/// 免费红包快照:hasElement(窗口上有挂件)/opened(已领取)/buttonText
-+ (NSDictionary *)v2FreeRedPacketSnapshot;
-/// 直调挂件 openRedpacket 领取(3s 冷却,每房 3 次上限,进房调 resetFreeRedPacketAttempts)
-+ (BOOL)v2GrabFreeRedPacket;
-+ (void)resetFreeRedPacketAttempts;
-/// H5 自动点「知道了」关闭开奖结果弹窗(防弹窗挡住后续福袋参与;3s 节流)
 + (void)dismissLotteryResultPopupViaJS;
 /// 开奖瞬间的强制关闭:0 节流,回调告知是否真的点到(known=YES),供引擎触发新一轮判定
 + (void)dismissLotteryResultPopupForce:(void (^)(BOOL clicked))done;
@@ -180,28 +171,6 @@ extern BOOL FuIsOwnChrome(UIView *view);
 /// 登记/移除福袋 Fragment 实例(切房时移除,防止旧房间福袋残留)
 + (void)noteLotteryFragment:(id)fragment;
 + (void)forgetLotteryFragment:(id)fragment;
-/// 登记/移除直播间红包 Fragment 实例(IESLiveRedEnvelopeFragment,持有挂件视图+弹窗标志)
-+ (void)noteRedEnvelopeFragment:(id)fragment;
-+ (void)forgetRedEnvelopeFragment:(id)fragment;
-/// 登记/移除直播间红包 Store 实例(HTSRedEnvelopeStore,持有领取 API 与当前红包模型)
-+ (void)noteRedEnvelopeStore:(id)store;
-+ (void)forgetRedEnvelopeStore:(id)store;
-+ (id)currentRedEnvelopeStore;
-/// 红包网络 API 登记(IESLiveRevenuePlayRedEnvelopeAPIImpl:真正的领取 API
-/// requestLuckyBoxReceiveApiWithReqType:boxIds:completion: 所在类)
-+ (void)noteRedEnvelopeAPI:(id)api;
-+ (NSArray *)registeredRedEnvelopeAPIs;
-+ (NSArray *)registeredRedEnvelopeStores;
-+ (id)currentBoundRedEnvelopeModel;
-/// 红包原生领取链路运行时惰性 hook(引擎每拍调用;两个类都加载后 hook 一次)。
-/// 替代 Logos %hook(HTS framework 晚于 %ctor 加载导致 Logos hook 落空)。
-+ (void)ensureRedEnvelopeRuntimeHooks;
-/// 手动抢观察到的 reqType/boxIds 摘要(nil=尚未观察到)
-+ (NSString *)redEnvObservedSummary;
-/// 原生直抢:自学习 reqType + 自建 APIImpl 实例直接发领取请求(未观察到返回 NO)
-+ (BOOL)v2NativeGrabRedpack:(NSString *)boxId;
-/// 当前在屏红包的 boxId(Store 模型 / 挂件视图 _redEnvelope 双来源;nil=取不到)
-+ (NSString *)v2CurrentRedEnvelopeBoxId;
 /// 强直播证据(VC 链/视图层确有直播特征,不依赖 Fragment 残留)。
 /// 划走前复核,防止 Fragment 未注销时把普通视频流当直播间自动下滑。
 + (BOOL)strongLiveEvidence;

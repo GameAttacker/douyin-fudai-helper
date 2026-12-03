@@ -17,7 +17,7 @@ static const NSUInteger kTopLimit = 60;
 
 static const char *const kFuBagKeys[] = {
     "chest", "treasure", "luckybag", "fudai", "lottery",
-    "redpacket", "welfare", "prize", "jackpot"
+    "welfare", "prize", "jackpot"
 };
 static const char *const kFuLiveKeys[] = {
     "htslive", "ieslive", "liveroom", "liveaudience"
@@ -57,7 +57,6 @@ static NSArray<NSString *> *FuVerifiedSeeds(void) {
              @"HTSLiveChestTask",
              @"HTSLiveWaitChestOpenInfo",
              @"HTSLiveChestCardInfo",
-             @"HTSLiveRedpackActivityInfo",
              @"HTSLivePreviewPromotionSyncData_LuckyBag",
              @"AWEIMCodeGenLuckyBagPrizeModel"];
 }
@@ -73,7 +72,6 @@ static NSArray<NSString *> *FuCandidateNames(void) {
              @"HTSLiveChestTask",
              @"HTSLiveWaitChestOpenInfo",
              @"HTSLiveChestCardInfo",
-             @"HTSLiveRedpackActivityInfo",
              @"HTSLivePreviewPromotionSyncData_LuckyBag",
              @"AWEIMCodeGenLuckyBagPrizeModel",
              @"IESLiveLotteryFloatingView"];

@@ -12,8 +12,6 @@
 //   7    条件不满足 → 立即划走 + 校验
 //   8    开奖 → H5 点「知道了」关弹窗 → drawWaitSec 等待新福袋,超时划走
 //   9    所有动作有开关,所有等待有参数,日志沿用 FuLog/FuLogKey/FuSetQuietLog
-//   10   钻石红包 → 免费才抢;付费需开关+上限都允许
-//   11   秒抢 → 240ms 快速通道,免费钻石红包/福袋优先
 //
 
 #import "FudaiEngine.h"
@@ -25,7 +23,7 @@
 
 typedef NS_ENUM(NSInteger, FuV2Stage) {
     FuV2StageIdle = 0,          // 非直播间(静默)
-    FuV2StageRoomScan,          // 房间内:找福袋/钻石红包
+    
     FuV2StageAnalyze,           // 条件解析中(等待数据就绪)
     FuV2StageParticipate,       // 执行参与动作
     FuV2StageDrawWait,          // 开奖后等待新福袋
@@ -94,22 +92,6 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 @property (strong, nonatomic) NSDate *swipeStartedAt;
 @property (copy, nonatomic) NSString *swipeReason;
 @property (assign, nonatomic) NSInteger swipeBagRemain;  // 切台时福袋剩余秒数,用于识破「假切台」(滚动但福袋没变)
-@property (assign, nonatomic) BOOL diamondHandledInRoom; // (保留字段,红包逻辑已 tick 级化)
-@property (assign, nonatomic) NSInteger redpackTries;      // 本房红包动作计数(上限12,防死循环)
-@property (assign, nonatomic) NSDate *redpackGrabbedAt;    // 最近一次点「抢」成功(4s 内不重开弹窗)
-@property (assign, nonatomic) NSDate *redpackSkipUntil;    // 条件红包跳过期(8s 内不再开弹窗)
-@property (assign, nonatomic) NSInteger redpackConfirmTries; // 条件红包确认框补点次数
-@property (assign, nonatomic) NSInteger redpackGrabCount;    // 本房点「抢」次数(诊断用)
-@property (assign, nonatomic) NSDate *redpackPendantWaitUntil; // 点挂件后等 Lynx 弹窗渲染(5s 内不重按)
-@property (assign, nonatomic) NSInteger redpackPendantTries;   // 点挂件开弹窗次数(3 次没起就放弃本房)
-@property (assign, nonatomic) BOOL redpackGiveUpLogged;        // 放弃诊断只打一次
-@property (assign, nonatomic) NSDate *redpackFirstSeenAt;      // 本房红包首次发现(划走避让 15s 预算起点)
-@property (assign, nonatomic) BOOL redpackPopupWasShowing;     // 上一拍红包弹窗在屏(收起瞬间报一次抢完总结)
-@property (assign, nonatomic) NSInteger redpackGrabNoResp;     // 连续点「抢」无响应计数(4 次=假弹窗/空弹窗,熔断转挂件)
-@property (assign, nonatomic) NSInteger redpackPendantIndex;   // 当前轮换的红包挂件(0 起,16:23 实测一房多红包)
-@property (assign, nonatomic) BOOL redpackExhausted;           // 本房红包挂件全部为条件红包(轮换完毕,放行划走)
-@property (assign, nonatomic) NSDate *redpackRotateAt;         // 上次条件红包轮换时刻(2.5s 防抖,防每拍 index++)
-@property (assign, nonatomic) NSInteger redpackModelDumpTries; // 红包模型 dump 尝试次数(每房 ≤4,拿到即停)
 
 @property (copy, nonatomic) NSString *lastLogSig;
 @property (copy, nonatomic) NSString *roomClassChain;
@@ -137,13 +119,14 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     FuSetQuietLog(cfg.quietLog);
     [FudaiScan setDanmakuInferAllowed:cfg.danmakuInfer];
     [[FudaiProbe shared] runAsync];
+    FuLog(@"开关:关注=%d 分享=%d 粉丝团=%d 花钻=%d(上限%ld) 秒抢=%d 静默=%d",
+          cfg.autoFollow, cfg.autoShare, cfg.autoJoinFansClub, cfg.allowDiamondSpend,
+          (long)cfg.maxDiamondCost, cfg.instantGrab, cfg.quietLog);
 
     // 静默监控 3s 一拍;进直播间后由 reschedule 切到 0.5s / 0.24s
     [self reschedule:3.0];
     FuLog(@"V2 引擎启动(状态机版) · 当前:%@", FuV2StageName(self.stage));
-    FuLog(@"开关:关注=%d 分享=%d 粉丝团=%d 花钻=%d(上限%ld) 钻石红包=%d 秒抢=%d 静默=%d",
-          cfg.autoFollow, cfg.autoShare, cfg.autoJoinFansClub, cfg.allowDiamondSpend,
-          (long)cfg.maxDiamondCost, cfg.diamondRedpackAuto, cfg.instantGrab, cfg.quietLog);
+
     [self fireStateChange];
 }
 
@@ -236,7 +219,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     // AWESearchViewController/test_search_transfer_feed,旧版当直播间白等 4s)。
     // 11:10:23 日志二次实锤(误报):搜索转发流承载的直播间,房间文本带
     // 「搜索|test_search_transfer_feed」、转场瞬间 VC 链短暂含 AWESearch,
-    // 守卫点「返回」会把正在抢红包的直播间直接退掉。补闸门:可见文本有
+    // 补闸门:可见文本有
     // 直播特征(退出直播/直播广场/本场点赞)或有强直播证据时,绝不点返回,
     // 交给正常直播间流程(这个"搜索页"其实是搜索转发进来的直播间)。
     {
@@ -282,13 +265,6 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
         return;
     }
 
-    // 钻石/人气红包:tick 级轮询,全阶段执行(除静默/划走)。
-    // 08:45 日志实锤:旧版只挂在扫描阶段,而房间普遍 5s「数据未就绪」就被划走,
-    // 红包整个房间周期一条动作都没有;提到 tick 级才能在等待数据/等开奖期间也抢。
-    if (self.stage != FuV2StageIdle && self.stage != FuV2StageSwipe) {
-        [self pollDiamondRedpack];
-    }
-
     switch (self.stage) {
         case FuV2StageIdle:        break;
         case FuV2StageRoomScan:    [self stepRoomScan];   break;
@@ -322,7 +298,6 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     self.panelDelayUntil = nil;
     self.clearedWakeDone = NO;
     [FudaiScan resetJoinClicked];        // 新房间清掉上一房的 H5 参与点击标记
-    [FudaiScan resetFreeRedPacketAttempts];   // 新房间清免费红包直调计数
     [FudaiScan resetLotteryOpenAttempts]; // 清掉上一房的面板直调计数(防 toggle 死循环带进新房)
     self.joinedAt = nil;
     self.popupDismissed = NO;
@@ -330,22 +305,6 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     self.awaitingDraw = NO;
     self.drawReported = NO;
     self.wonThisRoom = NO;
-    self.diamondHandledInRoom = NO;
-    self.redpackTries = 0;
-    self.redpackGrabbedAt = nil;
-    self.redpackSkipUntil = nil;
-    self.redpackConfirmTries = 0;
-    self.redpackGrabCount = 0;
-    self.redpackPendantWaitUntil = nil;
-    self.redpackPendantTries = 0;
-    self.redpackGiveUpLogged = NO;
-    self.redpackFirstSeenAt = nil;
-    self.redpackPopupWasShowing = NO;
-    self.redpackGrabNoResp = 0;
-    self.redpackPendantIndex = 0;
-    self.redpackExhausted = NO;
-    self.redpackRotateAt = nil;
-    self.redpackModelDumpTries = 0;
     self.swipeRetry = 0;
     self.joinedInRoom = 0;
     self.lastLogSig = nil;
@@ -382,12 +341,6 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
             [self leaveRoom];
             return;
         }
-    }
-    // 红包避让:弹窗在屏/刚点过抢/挂件等待期内不划走(09:09 实测:抢到一半被
-    // 「数据未就绪」划走,弹窗悬在半空)。下播房间不避让,立刻走。
-    if ([reason rangeOfString:@"下播"].location == NSNotFound && [self redpackHoldSwipe]) {
-        [self logThrottled:@"红包处理中,暂缓划走" every:3.0];
-        return;
     }
     self.swipeReason = reason;
     self.swipeRetry = 0;
@@ -463,274 +416,11 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 
 #pragma mark - 房间扫描(需求 3/10/11)
 
-// 钻石/人气红包轮换抢(tick 级,每拍执行)。
-// 两类红包(12-03 截图实锤):
-//   免费红包「【xx】的红包」大「抢」按钮 → 无条件直抢;
-//   人气红包「的人气红包」按钮下方「需N钻」+ 底部「送人气票 可抢红包」→ 花钻开关控制。
-// 多红包轮换:挂件会轮换多个红包,抢完一个 4s 后若挂件还在就再开下一个,上限 12 次/房。
-// IDA 实锤:HTSLiveRedpackActivityInfo 是 0 方法运行时模型,无原生领取 API,
-// 只能 UI 通道:挂件开弹窗 → 弹窗内精确点「抢」。
-- (void)pollDiamondRedpack {
-    FudaiConfig *cfg = [FudaiConfig shared];
-    if (!cfg.diamondRedpackAuto) return;
-    if (self.redpackTries >= 12) return;
-    // 红包原生链路运行时 hook(HTS framework 晚于 %ctor 加载,每拍 ensure 直到成功)
-    [FudaiScan ensureRedEnvelopeRuntimeHooks];
-    // 自学习观察到位时报一次(手动抢拿到 reqType 后,原生直抢随即可用)
-    static BOOL sObservedLogged = NO;
-    if (!sObservedLogged) {
-        NSString *obs = [FudaiScan redEnvObservedSummary];
-        if (obs) {
-            sObservedLogged = YES;
-            FuLog(@"原生直抢就绪(%@)", obs);
-        }
-    }
-
-    NSDictionary *snap = [FudaiScan v2DiamondRedpackSnapshot];
-    NSDate *now = [NSDate date];
-    if ([snap[@"hasItem"] boolValue] && !self.redpackFirstSeenAt) {
-        self.redpackFirstSeenAt = now;   // 划走避让 15s 预算起点
-    }
-    // 红包模型 dump(每房 ≤4 拍,拿到即停):Store.currentShowingSmallRedEnvelope
-    // 直读 boxId 等字段——确认字段后即可绕 UI 直调领取 API(原生直抢)。
-    if ([snap[@"hasItem"] boolValue] && self.redpackModelDumpTries < 4) {
-        self.redpackModelDumpTries++;
-        NSString *dump = [FudaiScan v2RedEnvelopeModelDump];
-        if (dump) FuLog(@"红包模型dump:\n%@", dump);
-        else if (self.redpackModelDumpTries == 1) {
-            // 16:40 实测:首房 componentMount 早于 hook 挂载 → Store 未登记,dump 查空。
-            // 打印登记数定位;hook 就位后进下一个房间即会正常登记。
-            FuLog(@"红包模型dump:空(Store 登记数=%ld,componentMount 可能早于 hook)",
-                  (long)[FudaiScan registeredRedEnvelopeStores].count);
-        }
-    }
-
-    // 弹窗在屏:文本探测为准,标题是图片时用精确「抢」视图兜底
-    BOOL popupText = [snap[@"popupShowing"] boolValue];
-    BOOL popupView = popupText ? NO : [FudaiScan diamondGrabExactViewPresent];
-    BOOL popupVisible = popupText || popupView;
-    // 抢完总结(11:12 实测 3 个红包点了 5 次「抢」,没有收尾反馈无从判断战果):
-    // 弹窗从在屏到消失且近期点过「抢」→ 报一次本房点抢次数。
-    if (self.redpackPopupWasShowing && !popupVisible && self.redpackGrabCount > 0 &&
-        self.redpackGrabbedAt && [now timeIntervalSinceDate:self.redpackGrabbedAt] < 6.0) {
-        // 16:40 实测:点「抢」1s 后弹窗自动收起但无任何领取 hook 命中——带 Store
-        // 状态收尾,用模型 boxStatus 变化判断是真抢中还是空放
-        NSString *d = [FudaiScan v2RedEnvelopeModelDump];
-        FuLogKey(@"红包弹窗已收起(本房点「抢」%ld 次,store=%ld)%@",
-                 (long)self.redpackGrabCount,
-                 (long)[FudaiScan registeredRedEnvelopeStores].count,
-                 d ? [NSString stringWithFormat:@"\n%@", d] : @"");
-    }
-    if (popupVisible && !self.redpackPopupWasShowing) {
-        self.redpackGrabNoResp = 0;   // 新弹窗出现,重置无响应计数
-    }
-    self.redpackPopupWasShowing = popupVisible;
-    if (popupVisible) {
-        NSDictionary *pop = [FudaiScan v2DiamondPopupSnapshot];
-        // 条件判定已改为弹窗卡片区域锚定(20:04 实测整屏文本被弹幕「送人气票」
-        // 污染,把免费弹窗当条件红包关掉)。卡片判定可信,不再要求 popupText 门。
-        BOOL conditional = [pop[@"conditional"] boolValue];
-        NSInteger need = [pop[@"needCost"] integerValue];
-        if (conditional && !(cfg.allowDiamondSpend && need <= cfg.maxDiamondCost)) {
-            // 条件红包未放行:关弹窗,轮换下一个挂件(16:23 实测一房 3 个红包,
-            // 旧逻辑只认定第一个是条件红包就整房放弃,2/3 号免费红包永远轮不到)。
-            [FudaiScan closeDiamondGrabPopup];
-            // 2.5s 防抖:弹窗在屏期间每拍都会进这里,不能每拍 index++
-            if (!self.redpackRotateAt ||
-                [now timeIntervalSinceDate:self.redpackRotateAt] >= 2.5) {
-                self.redpackRotateAt = now;
-                NSInteger total = [FudaiScan v2RedEnvelopePendantCount];
-                self.redpackPendantIndex++;
-                if (total > 0 && self.redpackPendantIndex >= total) {
-                    if (!self.redpackExhausted) {
-                        self.redpackExhausted = YES;
-                        FuLogKey(@"本房 %ld 个红包全为条件红包(需 %ld 钻),轮换完毕,不再暂缓划走",
-                                 (long)total, (long)need);
-                    }
-                    self.redpackSkipUntil = now;   // 8s 内不再开挂件
-                }
-                self.redpackPendantWaitUntil = nil;   // 清等待窗,轮换的下一个挂件可尽快开
-                self.redpackTries++;
-            }
-            return;
-        }
-        // 抢完结果判定:结果页关键词一旦出现就停手关窗(11:12 实测 3 个红包点了 5 次,
-        // 已抢完的卡片继续点是无用功)。关键词选强特征,防弹幕「手气不错」误触发。
-        if (popupText) {
-            NSString *t = pop[@"text"] ?: @"";
-            for (NSString *k in @[@"已抢到", @"已领取", @"已抢完", @"已抢光", @"抢到了"]) {
-                if ([t rangeOfString:k].location != NSNotFound) {
-                    [self logThrottled:[NSString stringWithFormat:@"红包结果页(%@),停手关窗", k] every:8.0];
-                    [FudaiScan closeDiamondGrabPopup];
-                    self.redpackGrabbedAt = now;   // 维持 4s 收尾窗口,期间只关窗不重开
-                    self.redpackPendantIndex++;    // 这个已抢完,下轮换下一个挂件
-                    return;
-                }
-            }
-        }
-        // 刚点过「抢」2s 内:条件红包可能弹确认框,补点确认(≤3 次)
-        if (conditional && self.redpackGrabbedAt &&
-            [now timeIntervalSinceDate:self.redpackGrabbedAt] < 2.0 &&
-            self.redpackConfirmTries < 3) {
-            if ([FudaiScan tapDiamondGrabConfirm]) self.redpackConfirmTries++;
-            return;
-        }
-        // 点过「抢」2.5s 内不重复点(09:32 实测 1s 内连点两次);等结果页/轮换
-        if (self.redpackGrabbedAt &&
-            [now timeIntervalSinceDate:self.redpackGrabbedAt] < 2.5) return;
-        // 19:49 实测熔断:点「抢」派发了但弹窗始终无反应(假弹窗=屏上恒在的
-        // 91×91「抢」Lynx 视图,让引擎一直以为弹窗开着、从不走开挂件分支——
-        // 这就是「红包为什么不像福袋那样点开」的根因)。连续 4 次无响应 →
-        // 关窗并放行到挂件开启路径。
-        if (self.redpackGrabNoResp >= 4) {
-            FuLog(@"点「抢」%ld 次弹窗无响应,疑似假弹窗/空弹窗,关闭转挂件路径",
-                  (long)self.redpackGrabNoResp);
-            [FudaiScan closeDiamondGrabPopup];
-            self.redpackGrabNoResp = 0;
-            self.redpackGrabbedAt = now;          // 2.5s 冷却,防下拍立刻重开
-            self.redpackPendantWaitUntil = nil;   // 清等待窗,允许开挂件
-            self.redpackTries++;
-            return;
-        }
-        // 原生直抢优先(自学习:手动抢一次拿到 reqType 后启用;boxId 直读
-        // Store.currentShowingSmallRedEnvelope / 挂件 _redEnvelope 模型)。
-        // 失败或不可用时回落 UI 通道点「抢」。
-        NSString *boxId = [FudaiScan v2CurrentRedEnvelopeBoxId];
-        if (boxId && [FudaiScan v2NativeGrabRedpack:boxId]) {
-            self.redpackGrabbedAt = now;
-            self.redpackGrabCount++;
-            self.redpackTries++;
-            [cfg bumpRedpack];
-            FuLog(@"红包原生直抢已发起(boxId=%@)", boxId);
-            return;
-        }
-        if ([FudaiScan tapDiamondGrabButton]) {
-            self.redpackGrabbedAt = now;
-            self.redpackGrabCount++;
-            self.redpackGrabNoResp++;   // 弹窗仍在屏才会走到这里,派发一次计一次
-            self.redpackTries++;
-            [cfg bumpRedpack];   // 每次真实点「抢」计一次(多红包轮换各计各的)
-            // 10:44 诊断:连点 3 次弹窗仍在 → 打弹窗文本快照,定位是「抢」没命中
-            // 热区还是已抢到但结果页文本探测不到
-            if (self.redpackGrabCount % 3 == 0) {
-                FuLog(@"红包点「抢」%ld 次弹窗仍在,文本快照:%@",
-                      (long)self.redpackGrabCount, pop[@"text"] ?: @"(空)");
-            }
-        }
-        return;
-    }
-
-    // 挂件刚点过:给 Lynx 弹窗 5s 渲染时间,期间绝不重按挂件——09:09 实测:
-    // 1.2s 连点 5 次,弹窗(渲染慢)每次都被下一次点按 toggle 掉,始终起不来。
-    // 11:12 实测弹窗渲染最慢 6s(点挂件 6s 后「抢」才出现),3.5s 窗口不够,
-    // 第二次点按正好把正在起的弹窗 toggle 掉 → 放宽到 5s。
-    // 期间直接试精确「抢」(弹窗其实已开但标题是图片、文本探测不到的场景)。
-    if (self.redpackPendantWaitUntil &&
-        [now timeIntervalSinceDate:self.redpackPendantWaitUntil] < 5.0) {
-        if ([FudaiScan tapDiamondGrabButton]) {
-            self.redpackGrabbedAt = now;
-            self.redpackTries++;
-            [cfg bumpRedpack];
-        }
-        return;
-    }
-
-    // 弹窗不在屏:刚抢完等结果动画/轮换(4s),2s 后顺手关结果弹窗防挡屏;
-    // 条件红包跳过期(8s)内不重开
-    if (self.redpackGrabbedAt && [now timeIntervalSinceDate:self.redpackGrabbedAt] < 4.0) {
-        if ([now timeIntervalSinceDate:self.redpackGrabbedAt] > 2.0) {
-            [FudaiScan closeDiamondGrabPopup];
-        }
-        return;
-    }
-    if (self.redpackSkipUntil && [now timeIntervalSinceDate:self.redpackSkipUntil] < 8.0) return;
-    if (![snap[@"hasItem"] boolValue]) return;
-    if (self.redpackPendantTries >= 6) {
-        // 09:32 实测:部分房间点多次挂件弹窗都起不来(可能已领完/Lynx 事件丢失)。
-        // 首次放弃时打一行诊断(挂件类链+位置),供下一轮分析;之后静默。
-        // 上限 3→6:多红包轮换需要更多开挂件预算(16:23 实测一房 3 个红包)。
-        if (!self.redpackGiveUpLogged) {
-            self.redpackGiveUpLogged = YES;
-            UIView *p = [FudaiScan diamondPendantView];
-            if (p) {
-                CGRect f = [p convertRect:p.bounds toView:nil];
-                NSMutableString *chain = [NSMutableString stringWithFormat:@"%@", p.class];
-                for (NSInteger i = 0; i < 3 && p.superview; i++) {
-                    p = p.superview;
-                    [chain appendFormat:@" < %@", p.class];
-                }
-                FuLog(@"红包弹窗 6 次未出现,本房放弃(挂件 %@ @ %@)",
-                      chain, NSStringFromCGRect(f));
-            } else {
-                FuLog(@"红包弹窗 6 次未出现,本房放弃(挂件已消失,可能已领完)");
-            }
-        }
-        return;
-    }
-    NSInteger cost = [snap[@"cost"] integerValue];
-    if (self.redpackTries == 0 && cost > 0) {
-        FuLogKey(@"发现红包(奖池 %ld 钻,免费直抢)", (long)cost);
-    }
-    BOOL opened = NO;
-    if ([FudaiScan v2RedEnvelopePendantCount] > 0) {
-        // 多红包轮换:按索引点指定挂件
-        opened = [FudaiScan v2OpenRedpackPendant:self.redpackPendantIndex];
-        if (!opened && self.redpackPendantIndex > 0) {
-            self.redpackPendantIndex = 0;   // 索引失效(挂件消失/被划走),下拍从 0 号重来
-            return;                          // 不在同拍双开,防节流叠加 toggle
-        }
-    } else {
-        opened = [FudaiScan v2OpenDiamondRedpack];   // 枚举落空走旧全链兜底
-    }
-    if (opened) {
-        self.redpackPendantTries++;
-        self.redpackTries++;
-        self.redpackPendantWaitUntil = now;
-    }
-}
-
-// 划走避让:红包弹窗在屏/刚点过抢/挂件等待期内不划走,预算 30s(自本房红包
-// 首次发现起),超时放行防卡死在没红包的房间。
-// 21:03 实测反馈:能抢的红包被划走——15s 预算不够(点抢+弹窗轮换+结果确认链
-// 全程无反馈),且挂件仍在屏时不应放行。改:挂件存在即避让,预算 30s。
-- (BOOL)redpackHoldSwipe {
-    if (![FudaiConfig shared].diamondRedpackAuto) return NO;
-    if (self.redpackExhausted && ![FudaiScan diamondGrabPanelShowing]) return NO;
-    // 全部挂件都是条件红包时放行划走;但之后新弹窗再出现(红包刷新)恢复避让
-    NSDate *now = [NSDate date];
-    if (self.redpackFirstSeenAt &&
-        [now timeIntervalSinceDate:self.redpackFirstSeenAt] > 30.0) return NO;
-    if ([FudaiScan diamondGrabPanelShowing]) return YES;
-    if ([FudaiScan diamondGrabExactViewPresent]) return YES;
-    // 挂件仍在屏(红包还没处理完/轮换未结束)持续避让
-    if ([FudaiScan v2RedEnvelopePendantCount] > 0) return YES;
-    if (self.redpackGrabbedAt && [now timeIntervalSinceDate:self.redpackGrabbedAt] < 4.0) return YES;
-    if (self.redpackPendantWaitUntil &&
-        [now timeIntervalSinceDate:self.redpackPendantWaitUntil] < 5.0) return YES;
-    return NO;
-}
-
 - (void)stepRoomScan {
     // 8:开奖弹窗每拍尝试关(H5 内部 3s 节流)
     [FudaiScan dismissLotteryResultPopupViaJS];
 
     FudaiConfig *cfg = [FudaiConfig shared];
-
-    // 10b:免费红包(粉丝团/口令红包挂件)。IDA 实锤 LeftFansRedpacketElement.openRedpacket
-    // 直调即完成领取(回调自动刷已领取状态),无需点任何弹窗。挂件不领口令、不花钻石,
-    // 只要 redPacketAuto 开着就抢。
-    if (cfg.redPacketAuto) {
-        NSDictionary *frp = [FudaiScan v2FreeRedPacketSnapshot];
-        if ([frp[@"hasElement"] boolValue] && ![frp[@"opened"] boolValue]) {
-            if ([FudaiScan v2GrabFreeRedPacket]) {
-                FuLogKey(@"发现免费红包(挂件「%@」),直调 openRedpacket 领取",
-                         frp[@"buttonText"] ?: @"?");
-                [cfg bumpRedpack];
-            } else {
-                [self logOnce:@"免费红包直调冷却中或达本房上限"];
-            }
-        }
-    }
 
     // bug1 清屏画面优先检测:抖音清屏后所有 UI(含福袋浮标/评论入口)隐藏,
     // 但 Fragment 可能已登记(hasModel=YES)。必须在福袋判定之前先识别清屏,
@@ -873,7 +563,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     }
     self.dataReadySince = nil;
 
-    // 条件行节流(10:18 日志实锤:划走被红包暂缓时解析条件每拍重跑,该行每秒刷屏)。
+    // 条件行节流(解析条件每拍重跑会刷屏)。
     // 签名不含剩余秒数(它每秒必变);条件组合没变时 10s 才重打一条。
     {
         NSString *condSig = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%@|%@",
@@ -1314,7 +1004,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 }
 
 // 按文本+时间节流。logOnce 只对相邻消息去重,09:32 实测「福袋数据等待超时」与
-// 「红包处理中,暂缓划走」两条交替出现,每拍都打、一房间刷 20+ 行——用时间节流根治。
+// 重复日志(同一文案每拍都打、一房间刷 20+ 行)用时间节流根治。
 - (void)logThrottled:(NSString *)text every:(NSTimeInterval)sec {
     if (!text.length) return;
     static NSMutableDictionary<NSString *, NSDate *> *lastAt = nil;
@@ -1366,16 +1056,12 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     [lines addObject:[NSString stringWithFormat:@"房间:第 %ld 轮 · 本房参与 %ld 次 · 开奖等待 %@",
                       (long)self.bagRound, (long)self.joinedInRoom, waitDesc]];
     [lines addObject:@"-- 开关 --"];
-    [lines addObject:[NSString stringWithFormat:@"主开关:%d 仅检测开关:%d 口令:%d 关注:%d 分享:%d 粉丝团:%d 花钻:%d 钻石红包:%d 秒抢:%d 静默:%d",
-                      cfg.master, cfg.detectOnly, cfg.codeCommentAuto, cfg.autoFollow, cfg.autoShare,
-                      cfg.autoJoinFansClub, cfg.allowDiamondSpend, cfg.diamondRedpackAuto,
-                      cfg.instantGrab, cfg.quietLog]];
+
     [lines addObject:@"-- 参数 --"];
     [lines addObject:[NSString stringWithFormat:@"只抢 %lds 内开奖 · 开奖后等 %lds · 进房等数据 %lds+宽限 %lds · 切台校验重试 %ld · 花钻上限 %ld",
                       (long)cfg.maxDrawWaitSec, (long)cfg.drawWaitSec, (long)cfg.bagDetectDelaySec,
                       (long)cfg.bagWaitSec, (long)cfg.switchVerifyMax, (long)cfg.maxDiamondCost]];
-    [lines addObject:[NSString stringWithFormat:@"今日参与 %ld · 中奖 %ld · 巡逻房间 %ld · 红包 %ld",
-                      (long)cfg.todayJoin, (long)cfg.todayWin, (long)cfg.patrolRooms, (long)cfg.todayRedpack]];
+
     [lines addObject:@"-- 类名探测 --"];
     [lines addObject:[[FudaiProbe shared].result reportText] ?: @"(尚未完成)"];
     [lines addObject:@"-- 可见文本 --"];

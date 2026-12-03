@@ -156,9 +156,7 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
 @property (strong, nonatomic) FudaiSwitchRow *shareRow;      // V2:分享条件自动分享
 @property (strong, nonatomic) FudaiSwitchRow *fansRow;       // V2:粉丝团条件自动加入
 @property (strong, nonatomic) FudaiSwitchRow *spendRow;      // V2:允许花钻
-@property (strong, nonatomic) FudaiSwitchRow *diamondRow;    // V2:钻石红包自动抢
 @property (strong, nonatomic) FudaiSwitchRow *quietRow;
-@property (strong, nonatomic) FudaiSwitchRow *redpackRow;
 @property (strong, nonatomic) FudaiSwitchRow *instantRow;
 @property (strong, nonatomic) FudaiSwitchRow *patrolRow;
 @property (strong, nonatomic) FudaiSwitchRow *winRow;
@@ -483,19 +481,11 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
     self.spendRow = [self addSwitchRowTo:stack icon:@"diamonds.shape.fill"
                                      tint:[UIColor colorWithRed:0.30 green:0.85 blue:0.90 alpha:1.0]
                                     title:@"允许花费钻石"
-                                 subtitle:@"默认关。开:粉丝团/钻石红包花费不超上限才执行(上限在参数页)"];
-    self.diamondRow = [self addSwitchRowTo:stack icon:@"yensign.circle"
-                                       tint:[UIColor colorWithRed:0.95 green:0.78 blue:0.24 alpha:1.0]
-                                      title:@"钻石红包 · 自动抢"
-                                   subtitle:@"默认开。免费钻石红包/钻石福袋直接秒抢;付费需开「允许花钻」"];
+                                 subtitle:@"默认关。开:粉丝团花费不超上限才执行(上限在参数页)"];
     self.quietRow = [self addSwitchRowTo:stack icon:@"speaker.slash.fill"
                                       tint:[UIColor colorWithRed:0.55 green:0.55 blue:0.60 alpha:1.0]
                                      title:@"日志静默"
                                   subtitle:@"默认关。开:只报发现福袋/发送口令/参与/开奖结果"];
-    self.redpackRow = [self addSwitchRowTo:stack icon:@"yensign.circle.fill"
-                                      tint:[UIColor colorWithRed:1.0 green:0.42 blue:0.36 alpha:1.0]
-                                     title:@"红包口令自动发送"
-                                  subtitle:@"红包出现即抓口令并自动评论"];
     self.instantRow = [self addSwitchRowTo:stack icon:@"bolt.fill"
                                       tint:[UIColor colorWithRed:1.0 green:0.80 blue:0.24 alpha:1.0]
                                      title:@"福袋秒抢模式"
@@ -521,9 +511,7 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
     self.shareRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"share" on:on]; };
     self.fansRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"fans" on:on]; };
     self.spendRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"spend" on:on]; };
-    self.diamondRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"diamond" on:on]; };
     self.quietRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"quiet" on:on]; };
-    self.redpackRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"redpack" on:on]; };
     self.instantRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"instant" on:on]; };
     self.patrolRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"patrol" on:on]; };
     self.winRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"win" on:on]; };
@@ -827,13 +815,11 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
     else if ([flag isEqualToString:@"share"]) cfg.autoShare = on;
     else if ([flag isEqualToString:@"fans"]) cfg.autoJoinFansClub = on;
     else if ([flag isEqualToString:@"spend"]) cfg.allowDiamondSpend = on;
-    else if ([flag isEqualToString:@"diamond"]) cfg.diamondRedpackAuto = on;
     else if ([flag isEqualToString:@"quiet"]) {
         cfg.quietLog = on;
         FuSetQuietLog(on);
         if (on) FuLogKey(@"日志静默已开启:只报发现福袋/发送口令/参与/开奖结果");
     }
-    else if ([flag isEqualToString:@"redpack"]) cfg.redPacketAuto = on;
     else if ([flag isEqualToString:@"instant"]) cfg.instantGrab = on;
     else if ([flag isEqualToString:@"patrol"]) cfg.roomPatrolAuto = on;
     else if ([flag isEqualToString:@"win"]) cfg.winBanner = on;
@@ -967,7 +953,7 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
 
 - (void)refreshUI {
     FudaiConfig *cfg = [FudaiConfig shared];
-    [self.statBar updateJoin:cfg.todayJoin win:cfg.todayWin rooms:cfg.patrolRooms pack:cfg.todayRedpack];
+    [self.statBar updateJoin:cfg.todayJoin win:cfg.todayWin rooms:cfg.patrolRooms];
     self.masterRow.on = cfg.master;
     self.superRow.on = cfg.superBagAuto;
     self.normalRow.on = cfg.normalBagAuto;
@@ -977,9 +963,7 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
     if (self.shareRow) self.shareRow.on = cfg.autoShare;
     if (self.fansRow) self.fansRow.on = cfg.autoJoinFansClub;
     if (self.spendRow) self.spendRow.on = cfg.allowDiamondSpend;
-    if (self.diamondRow) self.diamondRow.on = cfg.diamondRedpackAuto;
     self.quietRow.on = cfg.quietLog;
-    self.redpackRow.on = cfg.redPacketAuto;
     self.instantRow.on = cfg.instantGrab;
     self.patrolRow.on = cfg.roomPatrolAuto;
     self.winRow.on = cfg.winBanner;

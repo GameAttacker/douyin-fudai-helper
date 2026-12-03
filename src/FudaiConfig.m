@@ -15,13 +15,11 @@ static NSString *const kNormalBagAuto     = @"normalBagAuto";
 static NSString *const kCodeCommentAuto   = @"codeCommentAuto";
 static NSString *const kDanmakuInfer      = @"danmakuInfer";
 static NSString *const kAutoFollow        = @"autoFollow";
-static NSString *const kRedPacketAuto     = @"redPacketAuto";
 static NSString *const kInstantGrab       = @"instantGrab";
 static NSString *const kAutoShare         = @"autoShare";
 static NSString *const kAutoJoinFansClub  = @"autoJoinFansClub";
 static NSString *const kAllowDiamondSpend = @"allowDiamondSpend";
 static NSString *const kMaxDiamondCost    = @"maxDiamondCost";
-static NSString *const kDiamondRedpackAuto= @"diamondRedpackAuto";
 static NSString *const kSwitchVerifyMax   = @"switchVerifyMax";
 static NSString *const kRoomPatrolAuto    = @"roomPatrolAuto";
 static NSString *const kWinBanner         = @"winBanner";
@@ -41,7 +39,6 @@ static NSString *const kCodeTemplate      = @"codeTemplate";
 static NSString *const kShowFloatingBall  = @"showFloatingBall";
 static NSString *const kTodayJoin         = @"todayJoin";
 static NSString *const kTodayWin          = @"todayWin";
-static NSString *const kTodayRedpack      = @"todayRedpack";
 static NSString *const kPatrolRooms       = @"patrolRooms";
 static NSString *const kStatDay           = @"statDay";
 
@@ -101,14 +98,12 @@ static NSString *FuTodayKey(void) {
         kSuperBagAuto: @YES,
         kNormalBagAuto: @YES,
         kCodeCommentAuto: @YES,
-        kRedPacketAuto: @YES,
         kInstantGrab: @YES,
         // V2:付费动作默认全关,只抢免费;需要付费时用户显式打开对应开关
         kAutoShare: @NO,
         kAutoJoinFansClub: @NO,
         kAllowDiamondSpend: @NO,
         kMaxDiamondCost: @0,
-        kDiamondRedpackAuto: @YES,
         kSwitchVerifyMax: @3,
         kRoomPatrolAuto: @NO,
         kWinBanner: @YES,
@@ -127,7 +122,6 @@ static NSString *FuTodayKey(void) {
         kShowFloatingBall: @YES,
         kTodayJoin: @0,
         kTodayWin: @0,
-        kTodayRedpack: @0,
         kPatrolRooms: @0,
         kStatDay: @"",
     };
@@ -154,14 +148,12 @@ static NSString *FuTodayKey(void) {
     _danmakuInfer = [d boolForKey:kDanmakuInfer]; // 未设置时为 NO,即默认关
     // 未设置时默认开(关注免费且是福袋参与条件)
     _autoFollow = [d objectForKey:kAutoFollow] == nil ? YES : [d boolForKey:kAutoFollow];
-    _redPacketAuto = [d boolForKey:kRedPacketAuto];
     _instantGrab = [d boolForKey:kInstantGrab];
     // V2:未设置默认关(付费/分享有副作用),用 objectForKey 区分缺省值
     _autoShare = [d objectForKey:kAutoShare] == nil ? NO : [d boolForKey:kAutoShare];
     _autoJoinFansClub = [d objectForKey:kAutoJoinFansClub] == nil ? NO : [d boolForKey:kAutoJoinFansClub];
     _allowDiamondSpend = [d objectForKey:kAllowDiamondSpend] == nil ? NO : [d boolForKey:kAllowDiamondSpend];
     _maxDiamondCost = [d objectForKey:kMaxDiamondCost] == nil ? 0 : [d integerForKey:kMaxDiamondCost];
-    _diamondRedpackAuto = [d objectForKey:kDiamondRedpackAuto] == nil ? YES : [d boolForKey:kDiamondRedpackAuto];
     _switchVerifyMax = [d objectForKey:kSwitchVerifyMax] == nil ? 3 : [d integerForKey:kSwitchVerifyMax];
     _roomPatrolAuto = [d boolForKey:kRoomPatrolAuto];
     _winBanner = [d boolForKey:kWinBanner];
@@ -185,7 +177,6 @@ static NSString *FuTodayKey(void) {
 
     _todayJoin = [d integerForKey:kTodayJoin];
     _todayWin = [d integerForKey:kTodayWin];
-    _todayRedpack = [d integerForKey:kTodayRedpack];
     _patrolRooms = [d integerForKey:kPatrolRooms];
     _statDay = [d stringForKey:kStatDay] ?: @"";
 
@@ -211,13 +202,11 @@ static NSString *FuTodayKey(void) {
     [d setBool:_codeCommentAuto forKey:kCodeCommentAuto];
     [d setBool:_danmakuInfer forKey:kDanmakuInfer];
     [d setBool:_autoFollow forKey:kAutoFollow];
-    [d setBool:_redPacketAuto forKey:kRedPacketAuto];
     [d setBool:_instantGrab forKey:kInstantGrab];
     [d setBool:_autoShare forKey:kAutoShare];
     [d setBool:_autoJoinFansClub forKey:kAutoJoinFansClub];
     [d setBool:_allowDiamondSpend forKey:kAllowDiamondSpend];
     [d setInteger:_maxDiamondCost forKey:kMaxDiamondCost];
-    [d setBool:_diamondRedpackAuto forKey:kDiamondRedpackAuto];
     [d setInteger:_switchVerifyMax forKey:kSwitchVerifyMax];
     [d setBool:_roomPatrolAuto forKey:kRoomPatrolAuto];
     [d setBool:_winBanner forKey:kWinBanner];
@@ -237,7 +226,6 @@ static NSString *FuTodayKey(void) {
     [d setBool:_showFloatingBall forKey:kShowFloatingBall];
     [d setInteger:_todayJoin forKey:kTodayJoin];
     [d setInteger:_todayWin forKey:kTodayWin];
-    [d setInteger:_todayRedpack forKey:kTodayRedpack];
     [d setInteger:_patrolRooms forKey:kPatrolRooms];
     [d setObject:(_statDay ?: @"") forKey:kStatDay];
     // 抖音进程被强杀时 CFPreferences 有延迟落盘风险,这里显式同步
@@ -252,7 +240,6 @@ static NSString *FuTodayKey(void) {
     _statDay = today;
     _todayJoin = 0;
     _todayWin = 0;
-    _todayRedpack = 0;
     _patrolRooms = 0;
     [self save];
 }
@@ -260,12 +247,6 @@ static NSString *FuTodayKey(void) {
 - (void)bumpJoin {
     [self refreshDayIfNeeded];
     _todayJoin += 1;
-    [self save];
-}
-
-- (void)bumpRedpack {
-    [self refreshDayIfNeeded];
-    _todayRedpack += 1;
     [self save];
 }
 
@@ -285,7 +266,6 @@ static NSString *FuTodayKey(void) {
     _statDay = FuTodayKey();
     _todayJoin = 0;
     _todayWin = 0;
-    _todayRedpack = 0;
     _patrolRooms = 0;
     [self save];
 }

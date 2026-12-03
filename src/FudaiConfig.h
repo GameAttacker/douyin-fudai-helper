@@ -87,28 +87,24 @@ extern NSString *FuPatrolModeName(FuPatrolMode mode);
 @property (assign, nonatomic) NSInteger tapDelayMs;       // 点按后的稳定等待(毫秒)
 @property (copy, nonatomic) NSString *codeTemplate;       // 口令兜底模板
 @property (assign, nonatomic) BOOL showFloatingBall;      // 显示悬浮球
-@property (assign, nonatomic) BOOL redPacketAuto;        // 红包口令自动抓取发送
 @property (assign, nonatomic) BOOL instantGrab;          // 福袋秒抢(不等节拍,250ms 快速通道)
 
 // V2 新开关(面板 UI 保持原样,这些键直接写 NSUserDefaults suite com.zhipu.fudaihelper)
 @property (assign, nonatomic) BOOL autoShare;            // 分享条件:自动分享(默认关,分享面板需人工确认风险)
 @property (assign, nonatomic) BOOL autoJoinFansClub;     // 粉丝团条件:自动加入(默认关)
-@property (assign, nonatomic) BOOL allowDiamondSpend;    // 允许花费钻石开粉丝团/钻石红包(默认关=只抢免费)
+@property (assign, nonatomic) BOOL allowDiamondSpend;    // 允许花费钻石开粉丝团(默认关=只抢免费)
 @property (assign, nonatomic) NSInteger maxDiamondCost;  // 单次最多允许花费钻石数(默认 0;allowDiamondSpend 开才生效)
-@property (assign, nonatomic) BOOL diamondRedpackAuto;   // 钻石红包/钻石福袋自动抢(默认开,免费优先)
 @property (assign, nonatomic) NSInteger switchVerifyMax; // 划走后校验切台成功的最大重试次数(默认 3)
 
 // 统计(按日切)
 @property (assign, nonatomic) NSInteger todayJoin;    // 今日参与
 @property (assign, nonatomic) NSInteger todayWin;     // 今日中奖
-@property (assign, nonatomic) NSInteger todayRedpack; // 今日红包口令
 @property (assign, nonatomic) NSInteger patrolRooms;  // 巡逻房间
 @property (copy, nonatomic) NSString *statDay;        // 统计归属日 yyyy-MM-dd
 
 - (void)refreshDayIfNeeded;
 - (void)bumpJoin;
 - (void)bumpWin;
-- (void)bumpRedpack;
 - (void)bumpRoom;
 - (void)resetToday;
 
