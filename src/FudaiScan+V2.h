@@ -26,6 +26,8 @@
 
 /// 红包弹窗条件快照:showing / conditional(人气红包,需送人气票) / needCost(「需N钻」)
 + (NSDictionary *)v2DiamondPopupSnapshot;
+/// 红包弹窗是否在屏(文本「红包」+「随机开奖」,或视图级精确「抢」大按钮兜底)
++ (BOOL)diamondGrabPanelShowing;
 /// 打开红包弹窗:原生挂件按钮 → 文本定位挂件(上部小视图) → 文本入口(1.2s 节流)
 + (BOOL)v2OpenDiamondRedpack;
 /// 点弹窗「抢」按钮(只认精确文本「抢」防误点弹幕;原生视图树 → H5 注入)
