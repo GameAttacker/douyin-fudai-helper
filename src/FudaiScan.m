@@ -573,11 +573,13 @@ static NSString *FuEncLetters(const char *enc) {
             } else if ([letters isEqualToString:@"v@:@@Q"]) {
                 IMP hReg = imp_implementationWithBlock(^(id self, SEL cmd, id handler,
                                                          id method, unsigned long long auth) {
-                    NSString *ms = [method description] ?: @"";
-                    for (NSString *k in sRedEnvJsKeywords)
-                        if ([ms rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) {
-                            FuLog(@"[Lynx桥注册] method=%@", ms); break;
-                        }
+                    @try {
+                        NSString *ms = [method description] ?: @"";
+                        for (NSString *k in sRedEnvJsKeywords)
+                            if ([ms rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                                FuLog(@"[Lynx桥注册] method=%@", ms); break;
+                            }
+                    } @catch (NSException *e) {}
                     ((void (*)(id, SEL, id, id, unsigned long long))objc_msgSend)(self,
                         NSSelectorFromString(@"fudai_orig_registerHandlerBlock:forMethod:authType:"),
                         handler, method, auth);
@@ -610,13 +612,15 @@ static NSString *FuEncLetters(const char *enc) {
             NSString *letters = FuEncLetters(method_getTypeEncoding(sm));
             FuLog(@"[AioLink签名] call=%@", letters);
             void (^logCall)(id, id, id) = ^(id service, id method, id params) {
-                NSString *key = [NSString stringWithFormat:@"%@%@",
-                                 [service description] ?: @"", [method description] ?: @""];
-                for (NSString *k in sRedEnvJsKeywords)
-                    if ([key rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) {
-                        FuLog(@"[AioLink调用] service=%@ method=%@ params=%@",
-                              service, method, params); break;
-                    }
+                @try {
+                    NSString *key = [NSString stringWithFormat:@"%@%@",
+                                     [service description] ?: @"", [method description] ?: @""];
+                    for (NSString *k in sRedEnvJsKeywords)
+                        if ([key rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                            FuLog(@"[AioLink调用] service=%@ method=%@ params=%@",
+                                  service, method, params); break;
+                        }
+                } @catch (NSException *e) {}
             };
             if ([letters isEqualToString:@"v@:@@@@@@"]) {
                 IMP hCall = imp_implementationWithBlock(^(id self, SEL cmd, id service,
@@ -671,11 +675,13 @@ static NSString *FuEncLetters(const char *enc) {
             FuLog(@"[Annie签名] exc=%@", letters);
             if ([letters isEqualToString:@"v@:@@"]) {   // 全串精确匹配,防多参方法误命中
                 IMP hEx = imp_implementationWithBlock(^(id self, SEL cmd, id msg, id cb) {
-                    NSString *desc = [msg description] ?: @"";
-                    for (NSString *k in sRedEnvJsKeywords)
-                        if ([desc rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) {
-                            FuLog(@"[Annie分发] %@", desc); break;
-                        }
+                    @try {
+                        NSString *desc = [msg description] ?: @"";
+                        for (NSString *k in sRedEnvJsKeywords)
+                            if ([desc rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                                FuLog(@"[Annie分发] %@", desc); break;
+                            }
+                    } @catch (NSException *e) {}
                     ((void (*)(id, SEL, id, id))objc_msgSend)(self,
                         NSSelectorFromString(@"fudai_orig_excuteLatchLynxMethodWithMessage:callback:"),
                         msg, cb);
@@ -695,11 +701,13 @@ static NSString *FuEncLetters(const char *enc) {
             NSString *letters = FuEncLetters(method_getTypeEncoding(ppm));
             FuLog(@"[AioLink签名] proc=%@", letters);
             void (^logProc)(id) = ^(id params) {
-                NSString *desc = [params description] ?: @"";
-                for (NSString *k in sRedEnvJsKeywords)
-                    if ([desc rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) {
-                        FuLog(@"[AioLink分发] params=%@", desc); break;
-                    }
+                @try {
+                    NSString *desc = [params description] ?: @"";
+                    for (NSString *k in sRedEnvJsKeywords)
+                        if ([desc rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                            FuLog(@"[AioLink分发] params=%@", desc); break;
+                        }
+                } @catch (NSException *e) {}
             };
             if ([letters isEqualToString:@"v@:@@@@Q"]) {   // 4 对象 + unsigned long long(实测签名)
                 IMP hP = imp_implementationWithBlock(^(id self, SEL cmd, id params,
