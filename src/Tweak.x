@@ -129,9 +129,44 @@
     %orig;
 }
 
+// 领取结果处理(IDA: p_dealWithRedEnvelopResult:now:nativeTimeInterval: 0x22689988)。
+// 手动/自动抢的结果都从这里过——拿到 result 结构就能给引擎做「抢到了/没抢到」反馈。
+- (void)p_dealWithRedEnvelopResult:(id)result now:(id)now
+                 nativeTimeInterval:(long long)ti {
+    FuLog(@"[领取结果] result=%@ now=%@ ti=%lld", result, now, ti);
+    %orig;
+}
+
 - (void)handleReceivedRedEnvelope:(id)envelope isByHand:(BOOL)byHand message:(id)message {
     FuLog(@"[红包到达] 模型=%@ isByHand=%d envelope=%@",
           NSStringFromClass([envelope class]), byHand, envelope);
+    %orig;
+}
+
+%end
+
+// 红包网络 API(12-03 IDA 缓存实锤:IESLiveRevenuePlayRedEnvelopeAPIImpl,5 方法)。
+// 15:36 实测用户手动抢一次,[领取请求](Store.requestReceiveWithBoxIds)零输出
+// → Lynx「抢」走的不是 Store,而是这里的 requestLuckyBoxReceiveApiWithReqType:
+// boxIds:completion:(LuckyBox 命名与挂件系统一致)。打点拿真实 reqType/boxIds,
+// 登记实例为原生直抢铺路。
+%hook IESLiveRevenuePlayRedEnvelopeAPIImpl
+
+- (void)fetchAllRedEnvelopesWithRoomId:(id)roomId {
+    [FudaiScan noteRedEnvelopeAPI:(id)self];
+    FuLog(@"[红包API] fetchAll roomId=%@", roomId);
+    %orig;
+}
+
+- (void)requestLuckyboxShortTouchApiWithRoomId:(id)roomId {
+    [FudaiScan noteRedEnvelopeAPI:(id)self];
+    %orig;
+}
+
+- (void)requestLuckyBoxReceiveApiWithReqType:(long long)reqType boxIds:(id)boxIds
+                                  completion:(id)completion {
+    [FudaiScan noteRedEnvelopeAPI:(id)self];
+    FuLog(@"[领取API] reqType=%lld boxIds=%@", reqType, boxIds);
     %orig;
 }
 

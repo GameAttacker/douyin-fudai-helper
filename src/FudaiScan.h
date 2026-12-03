@@ -187,6 +187,11 @@ extern BOOL FuIsOwnChrome(UIView *view);
 + (void)noteRedEnvelopeStore:(id)store;
 + (void)forgetRedEnvelopeStore:(id)store;
 + (id)currentRedEnvelopeStore;
+/// 红包网络 API 登记(IESLiveRevenuePlayRedEnvelopeAPIImpl:真正的领取 API
+/// requestLuckyBoxReceiveApiWithReqType:boxIds:completion: 所在类)
++ (void)noteRedEnvelopeAPI:(id)api;
++ (NSArray *)registeredRedEnvelopeAPIs;
++ (NSArray *)registeredRedEnvelopeStores;
 /// 强直播证据(VC 链/视图层确有直播特征,不依赖 Fragment 残留)。
 /// 划走前复核,防止 Fragment 未注销时把普通视频流当直播间自动下滑。
 + (BOOL)strongLiveEvidence;

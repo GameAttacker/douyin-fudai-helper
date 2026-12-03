@@ -38,6 +38,9 @@
 + (BOOL)tapDiamondGrabConfirm;
 /// 关闭跳过的条件红包弹窗(锚定「抢」按钮的卡片区,禁全局无障碍兜底)
 + (BOOL)closeDiamondGrabPopup;
+/// 红包模型直读 dump(Store.currentShowingSmallRedEnvelope 等,boxId 探查;
+/// 无 Store 实例或模型返回 nil)
++ (NSString *)v2RedEnvelopeModelDump;
 /// 红包挂件视图(上部小尺寸「红包」/「价值N钻」文本视图),诊断用
 + (UIView *)diamondPendantView;
 

@@ -537,6 +537,44 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
     return [FudaiScan tapScreenPoint:mask];
 }
 
+// 红包模型直读(IDA 缓存实锤):HTSRedEnvelopeStore 上
+//   currentShowingSmallRedEnvelope(0x2268cf24)/currentShowingRedEnvelope/
+//   commingSmallRedEnvelope —— 当前在屏/即将上屏的红包模型,boxId 应在其中;
+//   p_dealWithRedEnvelopResult: —— 领取结果处理。
+// 每房 dump 一次,确认模型字段后即可绕 UI 直调领取 API(原生直抢最后一块拼图)。
++ (NSString *)v2RedEnvelopeModelDump {
+    NSMutableString *out = [NSMutableString string];
+    for (id store in [FudaiScan registeredRedEnvelopeStores]) {
+        [out appendFormat:@"<%@> ", NSStringFromClass([store class])];
+        for (NSString *sel in @[@"currentShowingSmallRedEnvelope", @"currentShowingRedEnvelope",
+                                @"commingSmallRedEnvelope"]) {
+            SEL s = NSSelectorFromString(sel);
+            if (![store respondsToSelector:s]) continue;
+            id model = ((id (*)(id, SEL))objc_msgSend)(store, s);
+            if (!model) { [out appendFormat:@"%@=nil; ", sel]; continue; }
+            [out appendFormat:@"%@<%@>={", sel, NSStringFromClass([model class])];
+            BOOL first = YES;
+            for (NSString *k in @[@"boxId", @"envelopeId", @"envelope_id", @"boxStatus",
+                                  @"status", @"type", @"reqType", @"diamondCount",
+                                  @"diamond_count", @"totalDiamond", @"remainTime",
+                                  @"redpacketId", @"Id"]) {
+                @try {
+                    id v = [model valueForKey:k];
+                    if (v) {
+                        [out appendFormat:@"%@%@=%@", first ? @"" : @" ", k, v];
+                        first = NO;
+                    }
+                } @catch (NSException *e) { }
+            }
+            [out appendString:@"} "];
+        }
+        [out appendString:@"\n"];
+    }
+    NSString *res = [out stringByTrimmingCharactersInSet:
+                     [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return res.length ? res : nil;
+}
+
 // 红包 Fragment 持有的挂件视图(12-03 IDA 实锤):
 //   fragment.smallRedEnvelopeView(0x228d2e68)—— 挂件原生视图,可能是
 //   HTSSmallRedEnvelopeView(原生,envelopeBtn 属性)或 IESLiveRedEnvelopeLynxView

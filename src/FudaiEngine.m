@@ -105,6 +105,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 @property (assign, nonatomic) BOOL redpackGiveUpLogged;        // 放弃诊断只打一次
 @property (assign, nonatomic) NSDate *redpackFirstSeenAt;      // 本房红包首次发现(划走避让 15s 预算起点)
 @property (assign, nonatomic) BOOL redpackPopupWasShowing;     // 上一拍红包弹窗在屏(收起瞬间报一次抢完总结)
+@property (assign, nonatomic) NSInteger redpackModelDumpTries; // 红包模型 dump 尝试次数(每房 ≤4,拿到即停)
 
 @property (copy, nonatomic) NSString *lastLogSig;
 @property (copy, nonatomic) NSString *roomClassChain;
@@ -336,6 +337,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     self.redpackGiveUpLogged = NO;
     self.redpackFirstSeenAt = nil;
     self.redpackPopupWasShowing = NO;
+    self.redpackModelDumpTries = 0;
     self.swipeRetry = 0;
     self.joinedInRoom = 0;
     self.lastLogSig = nil;
@@ -469,6 +471,13 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     NSDate *now = [NSDate date];
     if ([snap[@"hasItem"] boolValue] && !self.redpackFirstSeenAt) {
         self.redpackFirstSeenAt = now;   // 划走避让 15s 预算起点
+    }
+    // 红包模型 dump(每房 ≤4 拍,拿到即停):Store.currentShowingSmallRedEnvelope
+    // 直读 boxId 等字段——确认字段后即可绕 UI 直调领取 API(原生直抢)。
+    if ([snap[@"hasItem"] boolValue] && self.redpackModelDumpTries < 4) {
+        self.redpackModelDumpTries++;
+        NSString *dump = [FudaiScan v2RedEnvelopeModelDump];
+        if (dump) FuLog(@"红包模型dump:\n%@", dump);
     }
 
     // 弹窗在屏:文本探测为准,标题是图片时用精确「抢」视图兜底

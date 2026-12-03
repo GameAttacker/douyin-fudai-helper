@@ -251,6 +251,36 @@ static NSMutableArray *sRedEnvelopeStores = nil;
     return [sRedEnvelopeStores ?: @[] firstObject];
 }
 
+// 红包网络 API 登记(Tweak.x hook IESLiveRevenuePlayRedEnvelopeAPIImpl)。
+// 12-03 15:36 实测:用户手动抢一次红包,[领取请求](HTSRedEnvelopeStore.
+// requestReceiveWithBoxIds)零输出——该路径未被调用。缓存实锤真正的领取
+// 网络 API 是 requestLuckyBoxReceiveApiWithReqType:boxIds:completion:
+// (LuckyBox 命名与挂件系统一致,同 fetchAllRedEnvelopesWithRoomId: 同类)。
+// hook 打点后手动抢一次即可拿到真实 reqType/boxIds,为原生直抢铺路。
+static NSMutableArray *sRedEnvelopeAPIs = nil;
+
++ (void)noteRedEnvelopeAPI:(id)api {
+    if (!api) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sRedEnvelopeAPIs = [NSMutableArray array]; });
+    @try {
+        if (![api isKindOfClass:objc_getClass("IESLiveRevenuePlayRedEnvelopeAPIImpl")]) return;
+        if (![sRedEnvelopeAPIs containsObject:api]) {
+            [sRedEnvelopeAPIs insertObject:api atIndex:0];   // 最新的排最前
+            if (sRedEnvelopeAPIs.count > 4) [sRedEnvelopeAPIs removeLastObject];
+            FuLog(@"已登记红包API实例(共 %lu 个)", (unsigned long)sRedEnvelopeAPIs.count);
+        }
+    } @catch (NSException *e) { }
+}
+
++ (NSArray *)registeredRedEnvelopeAPIs {
+    return [sRedEnvelopeAPIs ?: @[] copy];
+}
+
++ (NSArray *)registeredRedEnvelopeStores {
+    return [sRedEnvelopeStores ?: @[] copy];
+}
+
 + (void)noteRedEnvelopeFragment:(id)fragment {
     if (!fragment) return;
     static dispatch_once_t once;
