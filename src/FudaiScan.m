@@ -440,7 +440,7 @@ static BOOL FuHookMethod(Class cls, SEL sel, NSString *prefix, IMP newImp) {
 // ② Fragment.smallRedEnvelopeView(HTSSmallRedEnvelopeView)的 _redEnvelope ivar(KVC)。
 + (NSString *)v2CurrentRedEnvelopeBoxId {
     SEL boxIdSel = NSSelectorFromString(@"boxId");
-    NSString *boxOf = ^(id model) {
+    NSString *(^boxOf)(id) = ^(id model) {
         if (!model || ![model respondsToSelector:boxIdSel]) return (NSString *)nil;
         @try {
             id v = ((id (*)(id, SEL))objc_msgSend)(model, boxIdSel);
