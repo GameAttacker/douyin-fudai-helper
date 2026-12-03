@@ -448,8 +448,11 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     }
 
     // 3:福袋检测(数据模型优先,UI 文本兜底)
+    // 已开奖(drawn=1)的模型不算福袋:房间只有一个福袋(用户确认),开奖后模型
+    // 可能挂一会才被新福袋替换——把它当福袋会对旧袋开假新一轮,进参与空转 20s。
     NSDictionary *snap = [FudaiScan v2LotterySnapshot];
-    BOOL hasBag = [snap[@"hasModel"] boolValue] ||
+    BOOL modelAlive = [snap[@"hasModel"] boolValue] && ![snap[@"drawn"] boolValue];
+    BOOL hasBag = modelAlive ||
                   [snap[@"remain"] integerValue] >= 0 ||
                   [FudaiScan hasVisibleViewMatching:FuV2BagKeys()];
     if (hasBag) {
@@ -505,6 +508,13 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     NSDictionary *snap = [FudaiScan v2LotterySnapshot];
     if (![snap[@"hasModel"] boolValue] && ![FudaiScan hasVisibleViewMatching:FuV2BagKeys()]) {
         self.stage = FuV2StageRoomScan;
+        return;
+    }
+    // 已开奖且本轮未参与的模型还挂着:面板只会是结果态,参与按钮永不出现,
+    // 继续走只会空转 20s 熔断。直接划走(本轮参与过的不在此列,交给开奖等待)。
+    if ([snap[@"hasModel"] boolValue] && [snap[@"drawn"] boolValue] &&
+        ![snap[@"ordered"] boolValue] && !self.roundJoined) {
+        [self swipeAway:@"当前福袋已开奖(本轮未参与)"];
         return;
     }
     FudaiConfig *cfg = [FudaiConfig shared];
@@ -946,25 +956,24 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
                 }
                 FuLogKey(@"开奖结果:%@", self.wonThisRoom ? @"中奖" : @"未中奖");
             }
-            FuLogKey(@"开奖等待期发现新福袋,立即参与");
+            FuLogKey(@"开奖等待期发现新福袋,开始新一轮");
             // 结果弹窗若还开着会挡住新福袋参与,立即补关一次
             __weak typeof(self) weak = self;
             [FudaiScan dismissLotteryResultPopupForce:^(BOOL clicked) {
                 if (clicked) weak.popupDismissed = YES;
             }];
+            // 只切到 RoomScan,不直接跳 Analyze:新一轮的完整状态重置(面板直调计数/
+            // 参与计时 participateSince/drawReported/bagRound 等 15 项)由 stepRoomScan
+            // 的发现福袋分支统一做。旧实现直接跳 Analyze 且漏掉多项重置,第二轮
+            // 「立即参与」后点不中按钮(20s 熔断划走)甚至第二轮开奖结果不报。
+            // 房间同时只有一个福袋(用户确认),这里认出的必然是新福袋,roundHandled=NO
+            // 保证 RoomScan 按新一轮处理。
             self.drawWaitUntil = nil;
             self.awaitingDraw = NO;
             self.roundHandled = NO;
             self.roundJoined = NO;
             self.joinedAt = nil;
-            [self storeRoundIdentity:snap];
-            self.actionStep = 0;
-            self.sentCode = nil;
-            self.codeJoinTriggered = NO;
-            self.commentPending = NO;
-            self.panelDelayUntil = nil;
-            self.dataReadySince = nil;
-            self.stage = FuV2StageAnalyze;
+            self.stage = FuV2StageRoomScan;
             return YES;
         }
     }
