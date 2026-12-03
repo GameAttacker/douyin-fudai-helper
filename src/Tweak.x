@@ -105,6 +105,38 @@
 
 %end
 
+// 直播间红包 Store 登记 + 领取链路观察(12-03 IDA 实锤:HTSRedEnvelopeStore,129 方法):
+//   requestReceiveWithBoxIds:result:count:reqType: —— 原生领取网络 API(Lynx「抢」最终调它)
+//   handleReceivedRedEnvelope:isByHand:message: —— 红包推送到达入口(模型类名在这里暴露)
+// 打点目的:用户手动抢一次红包,日志即可拿到真实 boxIds/count/reqType 与红包模型类名,
+// 下一步就能绕过 Lynx 触摸直接调 API 抢(合成触摸对 Lynx 热区不可靠,10:44 实测连点 8 次无效)。
+%hook HTSRedEnvelopeStore
+
+- (void)componentMount {
+    %orig;
+    [FudaiScan noteRedEnvelopeStore:(id)self];
+}
+
+- (void)componentUnmount {
+    [FudaiScan forgetRedEnvelopeStore:(id)self];
+    %orig;
+}
+
+- (void)requestReceiveWithBoxIds:(id)boxIds result:(id)result
+                           count:(long long)count reqType:(long long)reqType {
+    FuLog(@"[领取请求] boxIds=%@ count=%lld reqType=%lld result=%@",
+          boxIds, count, reqType, result);
+    %orig;
+}
+
+- (void)handleReceivedRedEnvelope:(id)envelope isByHand:(BOOL)byHand message:(id)message {
+    FuLog(@"[红包到达] 模型=%@ isByHand=%d envelope=%@",
+          NSStringFromClass([envelope class]), byHand, envelope);
+    %orig;
+}
+
+%end
+
 %hook IESLiveLotteryActionMethodImpl
 
 - (void)callWithParamModel:(id)param completionHandler:(id)handler {

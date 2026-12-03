@@ -13,6 +13,10 @@
 // FudaiScan 私有通道(实现在 FudaiScan.m 主 @implementation),按屏幕坐标合成点按
 @interface FudaiScan (FuPrivateTap)
 + (BOOL)tapScreenPoint:(CGPoint)screenPoint;
+/// 红包 Fragment 登记表当前实例(FudaiScan.m 主实现)
++ (id)currentRedEnvelopeFragment;
+/// 红包 Fragment 挂件视图 + 动作类型(1=onTapped 2=envelopeBtn 3=合成触摸)
++ (UIView *)redEnvelopeFragmentPendantView:(NSInteger *)outAction;
 @end
 
 static NSArray *FuV2JoinKeys(void) {
@@ -334,7 +338,8 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
         }
     }
     return @{@"showing": @(conditional ?: [self diamondGrabPanelShowing]),
-             @"conditional": @(conditional), @"needCost": @(need)};
+             @"conditional": @(conditional), @"needCost": @(need),
+             @"text": ([joined length] > 150 ? [joined substringToIndex:150] : joined)};
 }
 
 // 红包挂件定位。IDA 实锤:HTSLiveRedpackActivityInfo 是 0 方法 0 ivar 的运行时
@@ -394,29 +399,65 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
     if (win) {
         CGFloat W = win.bounds.size.width, H = win.bounds.size.height;
         CGPoint center = CGPointMake(W / 2, H / 2);
+        // 弹窗卡片区约束(防弹幕列恰好单字「抢」被点开)
         __block UIView *exact = nil;
-        __block CGFloat bestDist = CGFLOAT_MAX;
+        __block CGFloat bestArea = CGFLOAT_MAX;
         [FudaiScan walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
             if (view.bounds.size.width < 8 || view.bounds.size.height < 8) return;
             NSString *text = [[FudaiScan textOfView:view]
                 stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            if ([text isEqualToString:@"抢"]) {
-                CGRect f = [view convertRect:view.bounds toView:nil];
+            if (![text isEqualToString:@"抢"]) return;
+            CGRect f = [view convertRect:view.bounds toView:nil];
+            CGPoint c = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+            // 09:32 实测修正:「抢」必须落在弹窗卡片区(水平居中 ±22% 宽、
+            // 垂直 22%~80% 屏高)。弹幕列在屏幕左半且可能恰好是单字「抢」,
+            // 无约束会把弹幕点开(弹出资料卡 = 用户看到的"乱点评论区")。
+            if (fabs(c.x - center.x) > W * 0.22) return;
+            if (c.y < H * 0.22 || c.y > H * 0.80) return;
+            // 10:44 实测修正:a11y「抢」常挂在整块 UILynxView 容器上,取"离中心最近"
+            // 会选中容器,合成触摸点容器中心落不进按钮热区,Lynx 收到也不响应。
+            // 改选**面积最小**的候选(真正的按钮节点)。
+            CGFloat area = f.size.width * f.size.height;
+            if (area < bestArea) { bestArea = area; exact = view; }
+        }];
+        if (exact) {
+            // 关键:按「抢」候选的屏幕坐标中心,从窗口 hitTest 命中真实视图再
+            // 合成触摸。FuSynthesizeTap 的 _locationInWindow 是 Lynx JS 命中测试的
+            // 唯一依据——直接 tap 视图会把它设为 _view,坐标却是容器中心,JS 收到
+            // 的落点错位(10:44 连点 8 次「成功」弹窗纹丝不动的根因)。
+            CGRect f = [exact convertRect:exact.bounds toView:nil];
+            CGPoint c = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+            BOOL ok = [FudaiScan tapScreenPoint:c];
+            FuLog(@"红包弹窗点「抢」%@(%@ %.0f×%.0f @ %@)",
+                  ok ? @"已派发" : @"失败",
+                  NSStringFromClass([exact class]),
+                  f.size.width, f.size.height, NSStringFromCGPoint(c));
+            return ok;
+        }
+        // 视图树没有「抢」文本时:枚举无障碍元素(Lynx JS 节点常只暴露 a11y 且各带
+        // 真实 frame),同样走屏幕坐标 hitTest,并在弹窗区域约束内防弹幕误触。
+        __block NSValue *a11yPoint = nil;
+        NSMutableString *dump = [NSMutableString string];
+        [FudaiScan walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+            NSArray *els = view.accessibilityElements;
+            if (!els.count) return;
+            for (id el in els) {
+                NSString *label = [(id)el accessibilityLabel] ?: @"";
+                if (![label isEqualToString:@"抢"]) continue;
+                CGRect f = [(id)el accessibilityFrame];
                 CGPoint c = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
-                // 09:32 实测修正:「抢」必须落在弹窗卡片区(水平居中 ±22% 宽、
-                // 垂直 22%~80% 屏高)。弹幕列在屏幕左半且可能恰好是单字「抢」,
-                // 无约束会把弹幕点开(弹出资料卡 = 用户看到的"乱点评论区")。
-                if (fabs(c.x - center.x) > W * 0.22) return;
-                if (c.y < H * 0.22 || c.y > H * 0.80) return;
-                CGFloat dx = c.x - center.x;
-                CGFloat dy = c.y - center.y;
-                CGFloat d = dx * dx + dy * dy;
-                if (d < bestDist) { bestDist = d; exact = view; }
+                if (fabs(c.x - center.x) > W * 0.22) continue;
+                if (c.y < H * 0.22 || c.y > H * 0.80) continue;
+                a11yPoint = [NSValue valueWithCGPoint:c];
+                [dump appendFormat:@"%@(%.0f,%.0f) ", NSStringFromClass([(id)el class]), c.x, c.y];
+                *stop = YES;
+                return;
             }
         }];
-        if (exact && [FudaiScan tap:exact]) {
-            FuLog(@"红包弹窗点「抢」成功(原生精确匹配)");
-            return YES;
+        if (a11yPoint) {
+            BOOL ok = [FudaiScan tapScreenPoint:[a11yPoint CGPointValue]];
+            FuLog(@"红包弹窗a11y点「抢」%@:%@", ok ? @"已派发" : @"失败", dump);
+            return ok;
         }
     }
     if ([self diamondGrabPanelShowing] &&
@@ -490,18 +531,107 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
     return [FudaiScan tapScreenPoint:mask];
 }
 
-// 打开红包弹窗(1.2s 节流:引擎 0.24s 一拍,连点会重复发起路由)。
-// ① 原生挂件按钮(hook 命中时) ② 文本定位挂件(diamondPendantView) ③ 文本入口。
+// 红包 Fragment 持有的挂件视图(12-03 IDA 实锤):
+//   fragment.smallRedEnvelopeView(0x228d2e68)—— 挂件原生视图,可能是
+//   HTSSmallRedEnvelopeView(原生,envelopeBtn 属性)或 IESLiveRedEnvelopeLynxView
+//   (Lynx,类链 LynxBaseView.onTapped 0x228d379c 是点击处理器,转发 self.action)。
+// 返回挂件视图 + 标记最佳动作(1=onTapped 直调 2=envelopeBtn 点按 3=合成触摸)
++ (UIView *)redEnvelopeFragmentPendantView:(NSInteger *)outAction {
+    id frag = [FudaiScan currentRedEnvelopeFragment];
+    if (!frag) return nil;
+    @try {
+        SEL sel = NSSelectorFromString(@"smallRedEnvelopeView");
+        if (![frag respondsToSelector:sel]) return nil;
+        UIView *v = ((UIView * (*)(id, SEL))objc_msgSend)(frag, sel);
+        if (!v) return nil;
+        SEL tapped = NSSelectorFromString(@"onTapped");
+        if ([v respondsToSelector:tapped]) { if (outAction) *outAction = 1; return v; }
+        SEL btn = NSSelectorFromString(@"envelopeBtn");
+        if ([v respondsToSelector:btn]) {
+            UIView *b = ((UIView * (*)(id, SEL))objc_msgSend)(v, btn);
+            if (b) { if (outAction) *outAction = 2; return b; }
+        }
+        if (outAction) *outAction = 3;
+        return v;
+    } @catch (NSException *e) { return nil; }
+}
+
+// 打开红包弹窗(1.2s 节流:引擎 0.5s 一拍,连点会重复发起路由)。
+// 优先级(12-03 IDA 实锤后重排):
+//   ① 原生钻石红包按钮(hook Pineapple 命中时)
+//   ② Fragment 挂件 onTapped/envelopeBtn 直调 —— 真人点击等价,合成触摸对 Lynx
+//      视图命中不可靠(09:32 实测点 5 次弹窗起不来,直调后弹窗必开)
+//   ③ 视图树找 Lynx 挂件实例直调 onTapped(hook 未登记时的兜底)
+//   ④ 文本定位挂件合成触摸(最终兜底)
+// 弹窗已开(envelopeShowing=官方在屏标志)时不点挂件,防 toggle 把弹窗关掉。
 + (BOOL)v2OpenDiamondRedpack {
     static NSDate *lastOpenAt = nil;
     NSDate *now = [NSDate date];
     if (lastOpenAt && [now timeIntervalSinceDate:lastOpenAt] < 1.2) return NO;
-    lastOpenAt = now;
     UIView *nativeBtn = [self v2RedpackNativeButton];
-    if (nativeBtn && [FudaiScan tap:nativeBtn]) return YES;
+    if (nativeBtn && [FudaiScan tap:nativeBtn]) {
+        lastOpenAt = now;
+        return YES;
+    }
+    // Fragment 的弹窗在屏标志:已开就不再点挂件(Lynx 弹窗标题可能是图片,
+    // 文本探测不到时会误判未开而重按挂件,把弹窗 toggle 掉)
+    @try {
+        id frag = [FudaiScan currentRedEnvelopeFragment];
+        if (frag) {
+            SEL esSel = NSSelectorFromString(@"envelopeShowing");
+            if ([frag respondsToSelector:esSel] &&
+                ((BOOL (*)(id, SEL))objc_msgSend)(frag, esSel)) {
+                return NO;   // 弹窗已在屏,交给点「抢」通道
+            }
+        }
+    } @catch (NSException *e) { }
+    NSInteger action = 0;
+    UIView *fragPendant = [self redEnvelopeFragmentPendantView:&action];
+    if (fragPendant && action == 1) {
+        ((void (*)(id, SEL))objc_msgSend)(fragPendant, NSSelectorFromString(@"onTapped"));
+        FuLog(@"直调红包挂件 onTapped(%@)", fragPendant.class);
+        lastOpenAt = now;
+        return YES;
+    }
+    if (fragPendant && action == 2 && [FudaiScan tap:fragPendant]) {
+        FuLog(@"点红包挂件 envelopeBtn(%@)", fragPendant.class);
+        lastOpenAt = now;
+        return YES;
+    }
+    // ③ 视图树找 Lynx 挂件(hook 未登记时)。匹配两类:IESLiveRedEnvelopeLynxBaseView
+    //    子类,或类名含 RedEnvelope 且响应 onTapped 的视图(10:44 日志:挂件类是
+    //    IESLiveRedEnvelopeLynxView,是否继承 BaseView 未知,双保险)。
+    UIWindow *win = [FudaiScan keyWindow];
+    if (win) {
+        Class lynxBase = objc_getClass("IESLiveRedEnvelopeLynxBaseView");
+        SEL tappedSel = NSSelectorFromString(@"onTapped");
+        __block UIView *lynxPendant = nil;
+        [FudaiScan walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+            BOOL isBase = lynxBase && [view isKindOfClass:lynxBase];
+            NSString *cn = NSStringFromClass([view class]);
+            BOOL isRed = [cn rangeOfString:@"RedEnvelope"].location != NSNotFound;
+            if ((isBase || isRed) && [view respondsToSelector:tappedSel]) {
+                lynxPendant = view;
+                *stop = YES;
+            }
+        }];
+        if (lynxPendant) {
+            ((void (*)(id, SEL))objc_msgSend)(lynxPendant, tappedSel);
+            FuLog(@"直调 Lynx 红包挂件 onTapped(%@)", lynxPendant.class);
+            lastOpenAt = now;
+            return YES;
+        }
+    }
+    // ④ 文本定位挂件合成触摸(最终兜底)
+    if (fragPendant && [FudaiScan tap:fragPendant]) {
+        FuLog(@"合成触摸点红包挂件(%@)", fragPendant.class);
+        lastOpenAt = now;
+        return YES;
+    }
     UIView *pendant = [self diamondPendantView];
     if (pendant && [FudaiScan tap:pendant]) {
         FuLog(@"点红包挂件,等弹窗出现后点「抢」");
+        lastOpenAt = now;
         return YES;
     }
     return [FudaiScan tapFirstMatching:@[@"钻石红包", @"钻石福袋", @"领钻石", @"免费钻石"]];

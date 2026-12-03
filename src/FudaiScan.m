@@ -221,6 +221,36 @@ static NSMutableArray *sLotteryFragments = nil;
 //   envelopeShowing      —— 大红包弹窗在屏标志,比文本探测可靠
 static NSMutableArray *sRedEnvelopeFragments = nil;
 
+// 红包 Store 登记(Tweak.x hook HTSRedEnvelopeStore)。IDA 实锤(129 方法):
+//   currentShowingRedEnvelope —— 当前展示的红包模型(boxId 在里面)
+//   requestReceiveWithBoxIds:result:count:reqType: —— 原生领取网络 API
+//   closeRedEnvelopeView —— 关弹窗回调
+// hook requestReceiveWithBoxIds 打点后,用户手动抢一次即可看到真实参数,
+// 为后续原生直抢(绕过 Lynx 触摸)铺路。
+static NSMutableArray *sRedEnvelopeStores = nil;
+
++ (void)noteRedEnvelopeStore:(id)store {
+    if (!store) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sRedEnvelopeStores = [NSMutableArray array]; });
+    @try {
+        if (![store isKindOfClass:objc_getClass("HTSRedEnvelopeStore")]) return;
+        if (![sRedEnvelopeStores containsObject:store]) {
+            [sRedEnvelopeStores insertObject:store atIndex:0];   // 最新的排最前
+            if (sRedEnvelopeStores.count > 4) [sRedEnvelopeStores removeLastObject];
+            FuLog(@"已登记红包Store实例(共 %lu 个)", (unsigned long)sRedEnvelopeStores.count);
+        }
+    } @catch (NSException *e) { }
+}
+
++ (void)forgetRedEnvelopeStore:(id)store {
+    @try { [sRedEnvelopeStores removeObject:store]; } @catch (NSException *e) { }
+}
+
++ (id)currentRedEnvelopeStore {
+    return [sRedEnvelopeStores ?: @[] firstObject];
+}
+
 + (void)noteRedEnvelopeFragment:(id)fragment {
     if (!fragment) return;
     static dispatch_once_t once;
@@ -361,6 +391,30 @@ static NSDate *sFreeRPLastAt = nil;
         NSString *cls = NSStringFromClass([view class]);
         if ([cls rangeOfString:@"LiveRoom" options:NSCaseInsensitiveSearch].location != NSNotFound ||
             [cls rangeOfString:@"HTSLive" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            hit = YES;
+            *stop = YES;
+        }
+    }];
+    return hit;
+}
+
+// 强直播证据:VC 链或视图层确有直播特征(不依赖 Fragment 残留)。
+// 12-03 用户实测:从直播间返回普通视频流后 Fragment 未及时 unmount,
+// looksLikeLiveRoom 的 Fragment 铁证导致把视频流当直播间并自动下滑普通视频。
+// 划走前用它复核,防止在非直播间执行滑动。
++ (BOOL)strongLiveEvidence {
+    NSString *chain = [self topViewControllerClassChain] ?: @"";
+    for (NSString *key in @[@"Live", @"Room", @"HTS"]) {
+        if ([chain rangeOfString:key options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    }
+    UIWindow *win = [self keyWindow];
+    if (!win) return NO;
+    __block BOOL hit = NO;
+    [self walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+        NSString *cls = NSStringFromClass([view class]);
+        if ([cls rangeOfString:@"LiveRoom" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [cls rangeOfString:@"HTSLive" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [cls rangeOfString:@"IESLive" options:NSCaseInsensitiveSearch].location != NSNotFound) {
             hit = YES;
             *stop = YES;
         }

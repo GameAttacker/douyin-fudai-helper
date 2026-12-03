@@ -99,6 +99,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 @property (assign, nonatomic) NSDate *redpackGrabbedAt;    // 最近一次点「抢」成功(4s 内不重开弹窗)
 @property (assign, nonatomic) NSDate *redpackSkipUntil;    // 条件红包跳过期(8s 内不再开弹窗)
 @property (assign, nonatomic) NSInteger redpackConfirmTries; // 条件红包确认框补点次数
+@property (assign, nonatomic) NSInteger redpackGrabCount;    // 本房点「抢」次数(诊断用)
 @property (assign, nonatomic) NSDate *redpackPendantWaitUntil; // 点挂件后等 Lynx 弹窗渲染(3.5s 内不重按)
 @property (assign, nonatomic) NSInteger redpackPendantTries;   // 点挂件开弹窗次数(3 次没起就放弃本房)
 @property (assign, nonatomic) BOOL redpackGiveUpLogged;        // 放弃诊断只打一次
@@ -202,7 +203,15 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     self.tickCount += 1;
     if (self.tickCount % 8 == 0) [self fireStateChange];
 
-    // 1/12:总开关关 或 非直播间 → 静默(不扫描、不注入、不点按)
+    // 1/12:总开关关 或 非直播间 → 静默(不扫描、不注入、不点按)。
+    // 12-03 用户要求:非直播间最小线程——静默期每 ~1s 才探测一次直播态,
+    // 其余拍直接返回,不做任何视图遍历(looksLikeLiveRoom 全树 walk 开销大)。
+    if (self.stage == FuV2StageIdle) {
+        static NSDate *lastLiveProbe = nil;
+        NSDate *probeNow = [NSDate date];
+        if (lastLiveProbe && [probeNow timeIntervalSinceDate:lastLiveProbe] < 1.0) return;
+        lastLiveProbe = probeNow;
+    }
     BOOL live = cfg.master && [FudaiScan looksLikeLiveRoom];
     if (!live) {
         // 防抖:福袋 H5 面板全屏打开/房间转场瞬间,VC 链和视图关键词可能短暂落空,
@@ -310,6 +319,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     self.redpackGrabbedAt = nil;
     self.redpackSkipUntil = nil;
     self.redpackConfirmTries = 0;
+    self.redpackGrabCount = 0;
     self.redpackPendantWaitUntil = nil;
     self.redpackPendantTries = 0;
     self.redpackGiveUpLogged = NO;
@@ -337,6 +347,20 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 
 - (void)swipeAway:(NSString *)reason {
     if (self.stage == FuV2StageSwipe) return;
+    // 非直播间划走闸门(12-03 用户实测:普通视频流被自动下滑)。Fragment 残留会
+    // 让 looksLikeLiveRoom 误报 live,但划走必须有强直播证据(VC 链/视图层特征,
+    // 或可见文本的「退出直播/直播广场/本场点赞」),否则静默回 Idle,绝不滑动。
+    if ([reason rangeOfString:@"下播"].location == NSNotFound) {
+        NSString *texts = [FudaiScan joinedTextsLimit:40] ?: @"";
+        BOOL textMarked = ([texts rangeOfString:@"退出直播"].location != NSNotFound ||
+                           [texts rangeOfString:@"直播广场"].location != NSNotFound ||
+                           [texts rangeOfString:@"本场点赞"].location != NSNotFound);
+        if (!textMarked && ![FudaiScan strongLiveEvidence]) {
+            [self logThrottled:@"非直播间,静默退出(不划走)" every:5.0];
+            [self leaveRoom];
+            return;
+        }
+    }
     // 红包避让:弹窗在屏/刚点过抢/挂件等待期内不划走(09:09 实测:抢到一半被
     // 「数据未就绪」划走,弹窗悬在半空)。下播房间不避让,立刻走。
     if ([reason rangeOfString:@"下播"].location == NSNotFound && [self redpackHoldSwipe]) {
@@ -465,8 +489,15 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
             [now timeIntervalSinceDate:self.redpackGrabbedAt] < 2.5) return;
         if ([FudaiScan tapDiamondGrabButton]) {
             self.redpackGrabbedAt = now;
+            self.redpackGrabCount++;
             self.redpackTries++;
             [cfg bumpRedpack];   // 每次真实点「抢」计一次(多红包轮换各计各的)
+            // 10:44 诊断:连点 3 次弹窗仍在 → 打弹窗文本快照,定位是「抢」没命中
+            // 热区还是已抢到但结果页文本探测不到
+            if (self.redpackGrabCount % 3 == 0) {
+                FuLog(@"红包点「抢」%ld 次弹窗仍在,文本快照:%@",
+                      (long)self.redpackGrabCount, pop[@"text"] ?: @"(空)");
+            }
         }
         return;
     }

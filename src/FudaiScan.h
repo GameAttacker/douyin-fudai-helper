@@ -183,5 +183,12 @@ extern BOOL FuIsOwnChrome(UIView *view);
 /// 登记/移除直播间红包 Fragment 实例(IESLiveRedEnvelopeFragment,持有挂件视图+弹窗标志)
 + (void)noteRedEnvelopeFragment:(id)fragment;
 + (void)forgetRedEnvelopeFragment:(id)fragment;
+/// 登记/移除直播间红包 Store 实例(HTSRedEnvelopeStore,持有领取 API 与当前红包模型)
++ (void)noteRedEnvelopeStore:(id)store;
++ (void)forgetRedEnvelopeStore:(id)store;
++ (id)currentRedEnvelopeStore;
+/// 强直播证据(VC 链/视图层确有直播特征,不依赖 Fragment 残留)。
+/// 划走前复核,防止 Fragment 未注销时把普通视频流当直播间自动下滑。
++ (BOOL)strongLiveEvidence;
 
 @end
