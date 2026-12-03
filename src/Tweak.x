@@ -66,6 +66,25 @@
 
 %end
 
+// 免费红包(粉丝团/口令红包)挂件登记。IDA 40.2.0 实锤:
+// AWEPlayInteractionLeftFansRedpacketElement.openRedpacket(0x1697afa8) 是完整领取入口
+// ——埋点 + loading + 领取请求,回调直接 setIsOpenedRedpacket:/setRpReceiveCondition:,
+// 全程无需再点任何弹窗按钮。之前只 hook 了 Pineapple(钻石红包),
+// 免费红包挂件完全没覆盖 → 用户看到的「免费红包不会抢」。
+%hook AWEPlayInteractionLeftFansRedpacketElement
+
+- (void)viewDidLoad {
+    %orig;
+    [FudaiScan noteFreeRedPacketElement:(id)self];
+}
+
+- (void)viewController_didEndDisplaying {
+    %orig;
+    [FudaiScan forgetFreeRedPacketElement:(id)self];
+}
+
+%end
+
 %hook IESLiveLotteryActionMethodImpl
 
 - (void)callWithParamModel:(id)param completionHandler:(id)handler {

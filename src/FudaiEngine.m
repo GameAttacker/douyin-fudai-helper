@@ -269,6 +269,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     self.panelDelayUntil = nil;
     self.clearedWakeDone = NO;
     [FudaiScan resetJoinClicked];        // 新房间清掉上一房的 H5 参与点击标记
+    [FudaiScan resetFreeRedPacketAttempts];   // 新房间清免费红包直调计数
     [FudaiScan resetLotteryOpenAttempts]; // 清掉上一房的面板直调计数(防 toggle 死循环带进新房)
     self.joinedAt = nil;
     self.popupDismissed = NO;
@@ -405,6 +406,22 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
         } else {
             FuLogKey(@"钻石红包需 %ld 钻,未满足免费/开关条件,跳过", (long)cost);
             self.diamondHandledInRoom = YES;
+        }
+    }
+
+    // 10b:免费红包(粉丝团/口令红包挂件)。IDA 实锤 LeftFansRedpacketElement.openRedpacket
+    // 直调即完成领取(回调自动刷已领取状态),无需点任何弹窗。挂件不领口令、不花钻石,
+    // 只要 redPacketAuto 开着就抢。
+    if (cfg.redPacketAuto) {
+        NSDictionary *frp = [FudaiScan v2FreeRedPacketSnapshot];
+        if ([frp[@"hasElement"] boolValue] && ![frp[@"opened"] boolValue]) {
+            if ([FudaiScan v2GrabFreeRedPacket]) {
+                FuLogKey(@"发现免费红包(挂件「%@」),直调 openRedpacket 领取",
+                         frp[@"buttonText"] ?: @"?");
+                [cfg bumpRedpack];
+            } else {
+                [self logOnce:@"免费红包直调冷却中或达本房上限"];
+            }
         }
     }
 

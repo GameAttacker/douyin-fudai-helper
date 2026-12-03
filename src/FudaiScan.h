@@ -99,6 +99,15 @@ extern BOOL FuIsOwnChrome(UIView *view);
 + (void)noteDrawEvent;
 /// 近 windowSec 秒内出现过开奖事件(权威开奖信号,快照 realDrawTime 可能滞后不置位)
 + (BOOL)drawEventRecently:(NSTimeInterval)windowSec;
+
+/// 免费红包(粉丝团/口令红包挂件,IDA: AWEPlayInteractionLeftFansRedpacketElement)登记/清理
++ (void)noteFreeRedPacketElement:(id)element;
++ (void)forgetFreeRedPacketElement:(id)element;
+/// 免费红包快照:hasElement(窗口上有挂件)/opened(已领取)/buttonText
++ (NSDictionary *)v2FreeRedPacketSnapshot;
+/// 直调挂件 openRedpacket 领取(3s 冷却,每房 3 次上限,进房调 resetFreeRedPacketAttempts)
++ (BOOL)v2GrabFreeRedPacket;
++ (void)resetFreeRedPacketAttempts;
 /// H5 自动点「知道了」关闭开奖结果弹窗(防弹窗挡住后续福袋参与;3s 节流)
 + (void)dismissLotteryResultPopupViaJS;
 /// 开奖瞬间的强制关闭:0 节流,回调告知是否真的点到(known=YES),供引擎触发新一轮判定

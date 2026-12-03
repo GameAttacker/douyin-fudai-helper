@@ -227,6 +227,90 @@ static NSDate *sLastDrawEventAt = nil;
     return sLastDrawEventAt && [[NSDate date] timeIntervalSinceDate:sLastDrawEventAt] < windowSec;
 }
 
+// 免费红包(粉丝团/口令红包)挂件登记表(Tweak.x hook LeftFansRedpacketElement)。
+// IDA 40.2.0:AWEPlayInteractionLeftFansRedpacketElement.openRedpacket(0x1697afa8)
+// 是完整领取入口——埋点+loading+领取请求,回调直接 setIsOpenedRedpacket:,
+// 不需要再点任何弹窗。钻石红包(Pineapple)之外,直播间的免费红包挂件就是这个类。
+static NSHashTable *sFreeRedPacketElements = nil;
+static NSInteger sFreeRPAttempts = 0;
+static NSDate *sFreeRPLastAt = nil;
+
++ (void)noteFreeRedPacketElement:(id)element {
+    if (!element) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sFreeRedPacketElements = [NSHashTable weakObjectsHashTable]; });
+    @synchronized (sFreeRedPacketElements) {
+        [sFreeRedPacketElements addObject:element];
+    }
+}
+
++ (void)forgetFreeRedPacketElement:(id)element {
+    if (!element || !sFreeRedPacketElements) return;
+    @synchronized (sFreeRedPacketElements) {
+        [sFreeRedPacketElements removeObject:element];
+    }
+}
+
++ (void)resetFreeRedPacketAttempts {
+    sFreeRPAttempts = 0;
+}
+
+// 免费红包快照:找还在窗口上的挂件,读已领取状态与按钮文案
++ (NSDictionary *)v2FreeRedPacketSnapshot {
+    if (!sFreeRedPacketElements) return @{@"hasElement": @NO, @"opened": @YES, @"buttonText": @""};
+    __block id visible = nil;
+    __block BOOL opened = YES;
+    __block NSString *text = @"";
+    @synchronized (sFreeRedPacketElements) {
+        for (id e in sFreeRedPacketElements) {
+            if (!e) continue;
+            @try {
+                UIView *btn = [e valueForKey:@"redpacketBtn"];
+                if (![btn isKindOfClass:[UIView class]] || btn.hidden || !btn.window) continue;
+                visible = e;
+                opened = [[e valueForKey:@"isOpenedRedpacket"] boolValue];
+                if ([btn isKindOfClass:[UIButton class]]) text = [(UIButton *)btn currentTitle] ?: @"";
+                break;
+            } @catch (NSException *ex) { }
+        }
+    }
+    if (!visible) return @{@"hasElement": @NO, @"opened": @YES, @"buttonText": @""};
+    return @{@"hasElement": @YES, @"opened": @(opened), @"buttonText": text};
+}
+
+// 直调挂件 openRedpacket 领取。3s 冷却 + 每房 3 次上限(进房由引擎重置):
+// 领取请求是异步的,回调刷 isOpenedRedpacket 前挂件仍在,不设上限会连打请求。
++ (BOOL)v2GrabFreeRedPacket {
+    NSDate *now = [NSDate date];
+    if (sFreeRPLastAt && [now timeIntervalSinceDate:sFreeRPLastAt] < 3.0) return NO;
+    if (sFreeRPAttempts >= 3) return NO;
+    NSDictionary *snap = [self v2FreeRedPacketSnapshot];
+    if (![snap[@"hasElement"] boolValue] || [snap[@"opened"] boolValue]) return NO;
+    // 快照只给了可见性,重新拿元素对象直调
+    __block id target = nil;
+    @synchronized (sFreeRedPacketElements) {
+        for (id e in sFreeRedPacketElements) {
+            if (!e) continue;
+            @try {
+                UIView *btn = [e valueForKey:@"redpacketBtn"];
+                if ([btn isKindOfClass:[UIView class]] && !btn.hidden && btn.window) { target = e; break; }
+            } @catch (NSException *ex) { }
+        }
+    }
+    if (!target) return NO;
+    SEL sel = NSSelectorFromString(@"openRedpacket");
+    if (![target respondsToSelector:sel]) return NO;
+    @try {
+        sFreeRPLastAt = now;
+        sFreeRPAttempts += 1;
+        ((void (*)(id, SEL))objc_msgSend)(target, sel);
+        return YES;
+    } @catch (NSException *ex) {
+        FuLog(@"免费红包 openRedpacket 异常:%@", ex.name);
+        return NO;
+    }
+}
+
 
 + (BOOL)looksLikeLiveRoom {
     // 只要福袋 Fragment 还活着(componentUnmount 会清),就一定还在直播间,
