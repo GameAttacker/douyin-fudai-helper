@@ -689,17 +689,21 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     }
 }
 
-// 划走避让:红包弹窗在屏/刚点过抢/挂件等待期内不划走,预算 15s(自本房红包
+// 划走避让:红包弹窗在屏/刚点过抢/挂件等待期内不划走,预算 30s(自本房红包
 // 首次发现起),超时放行防卡死在没红包的房间。
+// 21:03 实测反馈:能抢的红包被划走——15s 预算不够(点抢+弹窗轮换+结果确认链
+// 全程无反馈),且挂件仍在屏时不应放行。改:挂件存在即避让,预算 30s。
 - (BOOL)redpackHoldSwipe {
     if (![FudaiConfig shared].diamondRedpackAuto) return NO;
     if (self.redpackExhausted && ![FudaiScan diamondGrabPanelShowing]) return NO;
     // 全部挂件都是条件红包时放行划走;但之后新弹窗再出现(红包刷新)恢复避让
     NSDate *now = [NSDate date];
     if (self.redpackFirstSeenAt &&
-        [now timeIntervalSinceDate:self.redpackFirstSeenAt] > 15.0) return NO;
+        [now timeIntervalSinceDate:self.redpackFirstSeenAt] > 30.0) return NO;
     if ([FudaiScan diamondGrabPanelShowing]) return YES;
     if ([FudaiScan diamondGrabExactViewPresent]) return YES;
+    // 挂件仍在屏(红包还没处理完/轮换未结束)持续避让
+    if ([FudaiScan v2RedEnvelopePendantCount] > 0) return YES;
     if (self.redpackGrabbedAt && [now timeIntervalSinceDate:self.redpackGrabbedAt] < 4.0) return YES;
     if (self.redpackPendantWaitUntil &&
         [now timeIntervalSinceDate:self.redpackPendantWaitUntil] < 5.0) return YES;

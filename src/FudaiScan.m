@@ -557,7 +557,7 @@ static NSString *FuEncLetters(const char *enc) {
             NSString *letters = FuEncLetters(method_getTypeEncoding(pm));
             FuLog(@"[Lynx桥签名] reg=%@", letters);
             // authType 可能是 q(long long)/Q(unsigned)/i(int),分支处理防 ABI 错配
-            if ([letters hasPrefix:@"v:@@@q"]) {
+            if ([letters hasPrefix:@"v@:@@q"]) {
                 IMP hReg = imp_implementationWithBlock(^(id self, SEL cmd, id handler,
                                                          id method, long long auth) {
                     NSString *ms = [method description] ?: @"";
@@ -570,7 +570,7 @@ static NSString *FuEncLetters(const char *enc) {
                         handler, method, auth);
                 });
                 FuHookMethod(piperCls, regSel, @"fudai_orig", hReg);
-            } else if ([letters hasPrefix:@"v:@@@Q"]) {
+            } else if ([letters hasPrefix:@"v@:@@Q"]) {
                 IMP hReg = imp_implementationWithBlock(^(id self, SEL cmd, id handler,
                                                          id method, unsigned long long auth) {
                     NSString *ms = [method description] ?: @"";
@@ -583,7 +583,7 @@ static NSString *FuEncLetters(const char *enc) {
                         handler, method, auth);
                 });
                 FuHookMethod(piperCls, regSel, @"fudai_orig", hReg);
-            } else if ([letters hasPrefix:@"v:@@@i"]) {
+            } else if ([letters hasPrefix:@"v@:@@i"]) {
                 IMP hReg = imp_implementationWithBlock(^(id self, SEL cmd, id handler,
                                                          id method, int auth) {
                     NSString *ms = [method description] ?: @"";
@@ -618,7 +618,7 @@ static NSString *FuEncLetters(const char *enc) {
                               service, method, params); break;
                     }
             };
-            if ([letters hasPrefix:@"v:@@@@@@"]) {
+            if ([letters hasPrefix:@"v@:@@@@@@"]) {
                 IMP hCall = imp_implementationWithBlock(^(id self, SEL cmd, id service,
                                                           id method, id tag, id view,
                                                           id params, id error) {
@@ -628,7 +628,7 @@ static NSString *FuEncLetters(const char *enc) {
                         service, method, tag, view, params, error);
                 });
                 FuHookMethod(stubCls, callSel, @"fudai_orig", hCall);
-            } else if ([letters hasPrefix:@"v:@@q@@@"]) {
+            } else if ([letters hasPrefix:@"v@:@q@@@"]) {
                 IMP hCall = imp_implementationWithBlock(^(id self, SEL cmd, id service,
                                                           id method, long long tag, id view,
                                                           id params, id error) {
@@ -645,7 +645,7 @@ static NSString *FuEncLetters(const char *enc) {
         Method rm2 = class_getInstanceMethod(stubCls, rcvSel);
         if (rm2) {
             NSString *letters2 = FuEncLetters(method_getTypeEncoding(rm2));
-            if ([letters2 hasPrefix:@"v:@@@@"]) {
+            if ([letters2 hasPrefix:@"v@:@@@@"]) {
                 IMP hRcv = imp_implementationWithBlock(^(id self, SEL cmd, id data,
                                                           id params, id err, id diCtx) {
                     ((void (*)(id, SEL, id, id, id, id))objc_msgSend)(self,
@@ -667,7 +667,7 @@ static NSString *FuEncLetters(const char *enc) {
         if (em) {
             NSString *letters = FuEncLetters(method_getTypeEncoding(em));
             FuLog(@"[Annie签名] exc=%@", letters);
-            if ([letters hasPrefix:@"v:@@@"]) {
+            if ([letters hasPrefix:@"v@:@@"]) {
                 IMP hEx = imp_implementationWithBlock(^(id self, SEL cmd, id msg, id cb) {
                     NSString *desc = [msg description] ?: @"";
                     for (NSString *k in sRedEnvJsKeywords)
@@ -699,7 +699,7 @@ static NSString *FuEncLetters(const char *enc) {
                         FuLog(@"[AioLink分发] params=%@", desc); break;
                     }
             };
-            if ([letters hasPrefix:@"v:@@@@@"]) {   // 4 个对象参数
+            if ([letters hasPrefix:@"v@:@@@@"]) {   // 4 个对象参数
                 IMP hP = imp_implementationWithBlock(^(id self, SEL cmd, id params,
                                                        id err, id tag, id ct) {
                     logProc(params);
@@ -708,7 +708,7 @@ static NSString *FuEncLetters(const char *enc) {
                         params, err, tag, ct);
                 });
                 FuHookMethod(lynxSvcCls, pSel, @"fudai_orig", hP);
-            } else if ([letters hasPrefix:@"v:@@@@q"]) {   // 末参 long long
+            } else if ([letters hasPrefix:@"v@:@@@q"]) {   // 末参 long long
                 IMP hP = imp_implementationWithBlock(^(id self, SEL cmd, id params,
                                                        id err, id tag, long long ct) {
                     logProc(params);
@@ -729,7 +729,7 @@ static NSString *FuEncLetters(const char *enc) {
         Method dtm = class_getInstanceMethod(sessCls, dtSel);
         if (dtm) {
             NSString *letters = FuEncLetters(method_getTypeEncoding(dtm));
-            if ([letters hasPrefix:@"@:@@@"]) {   // 返回 task(@),参数 request+block
+            if ([letters hasPrefix:@"@@:@@@"]) {   // 返回 task(@),参数 request+block
                 IMP hDt = imp_implementationWithBlock(^(id self, SEL cmd, id req, id comp) {
                     @try {
                         NSURL *u = [(NSURLRequest *)req URL];
