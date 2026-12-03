@@ -95,6 +95,8 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 @property (copy, nonatomic) NSString *swipeReason;
 @property (assign, nonatomic) NSInteger swipeBagRemain;  // 切台时福袋剩余秒数,用于识破「假切台」(滚动但福袋没变)
 @property (assign, nonatomic) BOOL diamondHandledInRoom; // 房间内钻石红包已处理(防重复抢)
+@property (assign, nonatomic) NSInteger diamondGrabTries;  // 钻石红包两阶段抢取拍数(上限10)
+@property (assign, nonatomic) BOOL diamondBumpedInRoom;    // 本房红包统计只 +1 一次
 
 @property (copy, nonatomic) NSString *lastLogSig;
 @property (copy, nonatomic) NSString *roomClassChain;
@@ -278,6 +280,8 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     self.drawReported = NO;
     self.wonThisRoom = NO;
     self.diamondHandledInRoom = NO;
+    self.diamondGrabTries = 0;
+    self.diamondBumpedInRoom = NO;
     self.swipeRetry = 0;
     self.joinedInRoom = 0;
     self.lastLogSig = nil;
@@ -381,31 +385,30 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 
     FudaiConfig *cfg = [FudaiConfig shared];
 
-    // 10/11:钻石红包优先(免费秒抢),FudaiScan+V2 内部只读文本+数据模型
+    // 10/11:钻石红包(主播发的红包,「价值N钻」是奖池奖励不是花费——用户实机
+    // 确认:直接抢,无需任何条件)。两阶段:A 点挂件开弹窗 → B 点弹窗「抢」,
+    // 每拍推进一次,原生状态 3=已开(抢到)/4=耗尽/5=过期 时本房结束。
     NSDictionary *diamond = [FudaiScan v2DiamondRedpackSnapshot];
-    if ([diamond[@"hasItem"] boolValue] && !self.diamondHandledInRoom) {
-        NSInteger cost = [diamond[@"cost"] integerValue];
-        BOOL free = [diamond[@"free"] boolValue];
-        BOOL spendOK = cfg.allowDiamondSpend && cost > 0 && cost <= cfg.maxDiamondCost;
-        if (free || spendOK) {
-            // 原生状态 3/4/5(已开/耗尽/过期)→本房已处理,不再重试
-            NSInteger ns = [diamond[@"nativeStatus"] integerValue];
-            if (ns == 3 || ns == 4 || ns == 5) {
-                FuLog(@"红包原生状态 %ld,本房不再重试", (long)ns);
-                self.diamondHandledInRoom = YES;
-                return;
-            }
-            if (!free) FuLogKey(@"钻石红包需 %ld 钻,开关与上限均允许,付费开启", (long)cost);
-            else FuLogKey(@"发现免费钻石红包,秒抢(原生状态%ld)", (long)ns);
-            if ([FudaiScan v2GrabDiamondRedpack]) {
-                self.diamondHandledInRoom = YES;
-                [cfg bumpRedpack];
-            } else {
-                [self logOnce:@"钻石红包入口未命中,下拍重试"];
-            }
-        } else {
-            FuLogKey(@"钻石红包需 %ld 钻,未满足免费/开关条件,跳过", (long)cost);
+    if ([diamond[@"hasItem"] boolValue] && !self.diamondHandledInRoom && cfg.diamondRedpackAuto) {
+        NSInteger ns = [diamond[@"nativeStatus"] integerValue];
+        if (ns == 3 || ns == 4 || ns == 5) {
+            FuLog(@"红包原生状态 %ld,本房红包流程结束", (long)ns);
             self.diamondHandledInRoom = YES;
+            return;
+        }
+        if (self.diamondGrabTries >= 10) {
+            FuLog(@"红包抢取尝试达上限,本房放弃(弹窗可能挡屏,已尝试自动点「抢」)");
+            self.diamondHandledInRoom = YES;
+            return;
+        }
+        self.diamondGrabTries++;
+        NSInteger cost = [diamond[@"cost"] integerValue];
+        if (self.diamondGrabTries == 1 && cost > 0) {
+            FuLogKey(@"发现钻石红包(奖池 %ld 钻,免费直抢,原生状态%ld)", (long)cost, (long)ns);
+        }
+        if ([FudaiScan v2GrabDiamondRedpack] && !self.diamondBumpedInRoom) {
+            self.diamondBumpedInRoom = YES;
+            [cfg bumpRedpack];
         }
     }
 

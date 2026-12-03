@@ -296,9 +296,46 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
     NSInteger cost = hasItem ? FuV2VisibleDiamondCost() : 0;
     // 原生已开/耗尽/过期 → 明确无待抢红包(即使文本快照还残留旧文案)
     if (nativeDead) { hasItem = NO; cost = 0; }
-    BOOL free = hasItem && (cost == 0 || [joined rangeOfString:@"免费"].location != NSNotFound);
+    // 12-03 用户实机确认:「价值250钻」是主播发的红包奖池(观众领到 250 钻),
+    // 不是花费。这类红包直接抢,无需任何条件 → free 恒 YES,cost 仅作日志展示。
+    BOOL free = YES;
     return @{@"hasItem": @(hasItem), @"cost": @(cost), @"free": @(free),
              @"nativeStatus": @(nstatus), @"nativeText": native[@"buttonText"] ?: @""};
+}
+
+// 抢红包弹窗是否在屏(截图实锤文案:「【xx】的红包」「N秒后随机开奖，开奖时需在直播间」)。
+// 两个特征同时出现才认定,单文案误命中(弹幕里恰好有其一)不至于误判。
++ (BOOL)diamondGrabPanelShowing {
+    NSString *joined = [FudaiScan joinedTextsLimit:80] ?: @"";
+    if ([joined rangeOfString:@"的红包"].location == NSNotFound) return NO;
+    return [joined rangeOfString:@"随机开奖"].location != NSNotFound;
+}
+
+// 点弹窗里的「抢」按钮。只认精确文本「抢」——子串匹配会把弹幕「抢到了」/
+// 「抢购」点开(弹开个人资料卡,等同于误触),绝不放宽。
+// 通道:① 原生视图树精确「抢」 ② H5 注入(弹窗若是 H5/Lynx 承载,JS 取最短
+// 文本节点,天然命中按钮而非标题「xx的红包」)。
++ (BOOL)tapDiamondGrabButton {
+    UIWindow *win = [FudaiScan keyWindow];
+    if (win) {
+        __block UIView *exact = nil;
+        [FudaiScan walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+            if (exact) { *stop = YES; return; }
+            if (view.bounds.size.width < 8 || view.bounds.size.height < 8) return;
+            NSString *text = [[FudaiScan textOfView:view]
+                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if ([text isEqualToString:@"抢"]) { exact = view; *stop = YES; }
+        }];
+        if (exact && [FudaiScan tap:exact]) {
+            FuLog(@"红包弹窗点「抢」成功(原生精确匹配)");
+            return YES;
+        }
+    }
+    if ([FudaiScan tapJoinButtonViaJS:@[@"抢", @"打开红包", @"拆红包"]]) {
+        FuLog(@"红包弹窗点「抢」:H5 注入已派发");
+        return YES;
+    }
+    return NO;
 }
 
 + (BOOL)v2OpenLotteryPanel {
@@ -366,16 +403,26 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
 }
 
 + (BOOL)v2GrabDiamondRedpack {
-    // ① 原生按钮:点击直达 AFDPineappleRedPacketManager openRedPacketPageOnAweme:
+    // 两阶段(引擎每拍调,靠状态自然推进):
+    // A. 抢红包弹窗已在屏 → 点「抢」(领取动作只能点弹窗按钮,原生侧无独立领取 API)
+    if ([self diamondGrabPanelShowing]) {
+        return [self tapDiamondGrabButton];
+    }
+    // B. 打开弹窗(1.2s 节流:开面板是异步路由,引擎 0.24s 一拍连点会重复发起路由请求)
+    static NSDate *lastOpenAt = nil;
+    NSDate *now = [NSDate date];
+    if (lastOpenAt && [now timeIntervalSinceDate:lastOpenAt] < 1.2) return NO;
+    lastOpenAt = now;
+    // ① 原生挂件按钮(触发 p_didTapRedPacketButton 0x118b5500 →
+    //    socialRedPacketManager.openRedPacketPageOnAweme:,IDA 实锤的开面板链路)
     UIView *nativeBtn = [self v2RedpackNativeButton];
-    if (nativeBtn && [FudaiScan tap:nativeBtn]) return YES;
-    // ② 文本入口
-    BOOL opened = [FudaiScan tapFirstMatching:@[@"钻石红包", @"钻石福袋", @"领钻石",
-                                                 @"免费钻石", @"拆红包", @"抢红包"]];
-    // ③ H5 面板兜底
-    BOOL joined = [FudaiScan tapJoinButtonViaJS:@[@"领取", @"立即领取", @"免费领",
-                                                   @"抢红包", @"打开红包", @"参与"]];
-    return opened || joined;
+    if (nativeBtn && [FudaiScan tap:nativeBtn]) {
+        FuLog(@"红包挂件已点,等弹窗出现后点「抢」");
+        return YES;
+    }
+    // ② 文本入口兜底(挂件没 hook 到时)
+    return [FudaiScan tapFirstMatching:@[@"钻石红包", @"钻石福袋", @"领钻石",
+                                          @"免费钻石", @"拆红包", @"抢红包"]];
 }
 
 @end
