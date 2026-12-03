@@ -101,6 +101,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 @property (assign, nonatomic) NSInteger redpackConfirmTries; // 条件红包确认框补点次数
 @property (assign, nonatomic) NSDate *redpackPendantWaitUntil; // 点挂件后等 Lynx 弹窗渲染(3.5s 内不重按)
 @property (assign, nonatomic) NSInteger redpackPendantTries;   // 点挂件开弹窗次数(3 次没起就放弃本房)
+@property (assign, nonatomic) BOOL redpackGiveUpLogged;        // 放弃诊断只打一次
 @property (assign, nonatomic) NSDate *redpackFirstSeenAt;      // 本房红包首次发现(划走避让 15s 预算起点)
 
 @property (copy, nonatomic) NSString *lastLogSig;
@@ -298,6 +299,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     self.redpackConfirmTries = 0;
     self.redpackPendantWaitUntil = nil;
     self.redpackPendantTries = 0;
+    self.redpackGiveUpLogged = NO;
     self.redpackFirstSeenAt = nil;
     self.swipeRetry = 0;
     self.joinedInRoom = 0;
@@ -325,7 +327,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     // 红包避让:弹窗在屏/刚点过抢/挂件等待期内不划走(09:09 实测:抢到一半被
     // 「数据未就绪」划走,弹窗悬在半空)。下播房间不避让,立刻走。
     if ([reason rangeOfString:@"下播"].location == NSNotFound && [self redpackHoldSwipe]) {
-        [self logOnce:@"红包处理中,暂缓划走"];
+        [self logThrottled:@"红包处理中,暂缓划走" every:3.0];
         return;
     }
     self.swipeReason = reason;
@@ -445,6 +447,9 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
             if ([FudaiScan tapDiamondGrabConfirm]) self.redpackConfirmTries++;
             return;
         }
+        // 点过「抢」2.5s 内不重复点(09:32 实测 1s 内连点两次);等结果页/轮换
+        if (self.redpackGrabbedAt &&
+            [now timeIntervalSinceDate:self.redpackGrabbedAt] < 2.5) return;
         if ([FudaiScan tapDiamondGrabButton]) {
             self.redpackGrabbedAt = now;
             self.redpackTries++;
@@ -476,7 +481,27 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     }
     if (self.redpackSkipUntil && [now timeIntervalSinceDate:self.redpackSkipUntil] < 8.0) return;
     if (![snap[@"hasItem"] boolValue]) return;
-    if (self.redpackPendantTries >= 3) return;   // 点 3 次挂件弹窗都没起:本房红包放弃
+    if (self.redpackPendantTries >= 3) {
+        // 09:32 实测:部分房间点 3 次挂件弹窗都起不来(可能已领完/Lynx 事件丢失)。
+        // 首次放弃时打一行诊断(挂件类链+位置),供下一轮分析;之后静默。
+        if (!self.redpackGiveUpLogged) {
+            self.redpackGiveUpLogged = YES;
+            UIView *p = [FudaiScan diamondPendantView];
+            if (p) {
+                CGRect f = [p convertRect:p.bounds toView:nil];
+                NSMutableString *chain = [NSMutableString stringWithFormat:@"%@", p.class];
+                for (NSInteger i = 0; i < 3 && p.superview; i++) {
+                    p = p.superview;
+                    [chain appendFormat:@" < %@", p.class];
+                }
+                FuLog(@"红包弹窗 3 次未出现,本房放弃(挂件 %@ @ %@)",
+                      chain, NSStringFromCGRect(f));
+            } else {
+                FuLog(@"红包弹窗 3 次未出现,本房放弃(挂件已消失,可能已领完)");
+            }
+        }
+        return;
+    }
     NSInteger cost = [snap[@"cost"] integerValue];
     if (self.redpackTries == 0 && cost > 0) {
         FuLogKey(@"发现红包(奖池 %ld 钻,免费直抢)", (long)cost);
@@ -639,7 +664,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
                 return;
             }
         }
-        [self logOnce:@"福袋数据等待超时仍未就绪,跳过本房"];
+        [self logThrottled:@"福袋数据等待超时仍未就绪,跳过本房" every:2.0];
         [self swipeAway:@"福袋数据长时间未就绪"];
         return;
     }
@@ -1079,6 +1104,20 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 - (void)logOnce:(NSString *)text {
     if (!text.length || [text isEqualToString:self.lastLogSig]) return;
     self.lastLogSig = text;
+    FuLog(@"%@", text);
+}
+
+// 按文本+时间节流。logOnce 只对相邻消息去重,09:32 实测「福袋数据等待超时」与
+// 「红包处理中,暂缓划走」两条交替出现,每拍都打、一房间刷 20+ 行——用时间节流根治。
+- (void)logThrottled:(NSString *)text every:(NSTimeInterval)sec {
+    if (!text.length) return;
+    static NSMutableDictionary<NSString *, NSDate *> *lastAt = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lastAt = [NSMutableDictionary dictionary]; });
+    NSDate *now = [NSDate date];
+    NSDate *prev = lastAt[text];
+    if (prev && [now timeIntervalSinceDate:prev] < sec) return;
+    lastAt[text] = now;
     FuLog(@"%@", text);
 }
 

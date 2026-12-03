@@ -10,6 +10,11 @@
 #import "FudaiScan+V2.h"
 #import <objc/message.h>
 
+// FudaiScan 私有通道(实现在 FudaiScan.m 主 @implementation),按屏幕坐标合成点按
+@interface FudaiScan (FuPrivateTap)
++ (BOOL)tapScreenPoint:(CGPoint)screenPoint;
+@end
+
 static NSArray *FuV2JoinKeys(void) {
     return @[@"参与福袋", @"立即参与", @"我要参与", @"去参与", @"立即参加", @"抢福袋",
              @"参与抽奖", @"马上参与", @"一键参与", @"参与领奖", @"点击参与",
@@ -397,8 +402,14 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
                 stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
             if ([text isEqualToString:@"抢"]) {
                 CGRect f = [view convertRect:view.bounds toView:nil];
-                CGFloat dx = CGRectGetMidX(f) - center.x;
-                CGFloat dy = CGRectGetMidY(f) - center.y;
+                CGPoint c = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+                // 09:32 实测修正:「抢」必须落在弹窗卡片区(水平居中 ±22% 宽、
+                // 垂直 22%~80% 屏高)。弹幕列在屏幕左半且可能恰好是单字「抢」,
+                // 无约束会把弹幕点开(弹出资料卡 = 用户看到的"乱点评论区")。
+                if (fabs(c.x - center.x) > W * 0.22) return;
+                if (c.y < H * 0.22 || c.y > H * 0.80) return;
+                CGFloat dx = c.x - center.x;
+                CGFloat dy = c.y - center.y;
                 CGFloat d = dx * dx + dy * dy;
                 if (d < bestDist) { bestDist = d; exact = view; }
             }
@@ -421,9 +432,62 @@ static NSInteger FuV2IntCall1(id obj, SEL sel, id arg) {
     return [FudaiScan tapFirstMatching:@[@"确认发送", @"送1枚人气票", @"确认", @"确定"]];
 }
 
-// 关闭跳过的条件红包弹窗(卡片下方圆形 × 无文本,先试无障碍「关闭」)
+// 关闭红包弹窗。09:32 实测根因:tapFirstMatching(@「关闭」)的无障碍兜底命中了
+// 左下角评论区元素(667pt 屏 y=622 正是底部评论输入条),把评论区点开——用户看到
+// 「不抢红包,反而动评论区」。重写:
+//   ① 锚定弹窗「抢」按钮,只在卡片区(同列 ±60pt、竖向 ±260pt)找小尺寸
+//      「关闭/close」标签视图直接点;
+//   ② 找不到 → 点「抢」上方 90pt 的遮罩区(卡片外,标准点外关闭);
+//   ③ 绝不做全局无障碍兜底;2s 节流(引擎 0.5s 一拍会反复调)。
 + (BOOL)closeDiamondGrabPopup {
-    return [FudaiScan tapFirstMatching:@[@"关闭", @"close"]];
+    static NSDate *lastCloseAt = nil;
+    NSDate *now = [NSDate date];
+    if (lastCloseAt && [now timeIntervalSinceDate:lastCloseAt] < 2.0) return NO;
+    // 锚点:弹窗卡片的「抢」按钮(区域约束与 tapDiamondGrabButton 一致)
+    UIWindow *win = [FudaiScan keyWindow];
+    if (!win) return NO;
+    CGFloat W = win.bounds.size.width, H = win.bounds.size.height;
+    __block UIView *grab = nil;
+    [FudaiScan walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+        if (view.bounds.size.width < 8 || view.bounds.size.height < 8) return;
+        NSString *text = [[FudaiScan textOfView:view]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (![text isEqualToString:@"抢"]) return;
+        CGRect f = [view convertRect:view.bounds toView:nil];
+        CGPoint c = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+        if (fabs(c.x - W / 2) > W * 0.22) return;
+        if (c.y < H * 0.22 || c.y > H * 0.80) return;
+        grab = view;
+        *stop = YES;
+    }];
+    if (!grab) return NO;   // 弹窗不在屏(锚点缺失),绝不盲点——防误触评论区
+    lastCloseAt = now;
+    CGRect gf = [grab convertRect:grab.bounds toView:nil];
+    CGFloat gcx = CGRectGetMidX(gf), gcy = CGRectGetMidY(gf);
+    __block UIView *closeBtn = nil;
+    [FudaiScan walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+        CGFloat w = view.bounds.size.width, h = view.bounds.size.height;
+        if (w < 8 || w > 80 || h < 8 || h > 80) return;
+        NSString *text = [[FudaiScan textOfView:view]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        BOOL isClose = [text caseInsensitiveCompare:@"关闭"] == NSOrderedSame ||
+                       [text caseInsensitiveCompare:@"close"] == NSOrderedSame;
+        if (!isClose) return;
+        CGRect f = [view convertRect:view.bounds toView:nil];
+        CGPoint c = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+        if (fabs(c.x - gcx) > 60) return;
+        if (fabs(c.y - gcy) > 260) return;
+        closeBtn = view;
+        *stop = YES;
+    }];
+    if (closeBtn && [FudaiScan tap:closeBtn]) {
+        FuLog(@"已点红包弹窗关闭按钮");
+        return YES;
+    }
+    // 兜底:点「抢」上方 90pt 遮罩(卡片外,标准点外关闭;不落在任何列表/输入条上)
+    CGPoint mask = CGPointMake(gcx, MAX(64.0, gf.origin.y - 90.0));
+    FuLog(@"红包弹窗点卡片外遮罩关闭");
+    return [FudaiScan tapScreenPoint:mask];
 }
 
 // 打开红包弹窗(1.2s 节流:引擎 0.24s 一拍,连点会重复发起路由)。

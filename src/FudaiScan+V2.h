@@ -36,8 +36,10 @@
 + (BOOL)diamondGrabExactViewPresent;
 /// 条件红包点「抢」后的确认框(「确认发送/送1枚人气票」)
 + (BOOL)tapDiamondGrabConfirm;
-/// 关闭跳过的条件红包弹窗(无障碍「关闭」)
+/// 关闭跳过的条件红包弹窗(锚定「抢」按钮的卡片区,禁全局无障碍兜底)
 + (BOOL)closeDiamondGrabPopup;
+/// 红包挂件视图(上部小尺寸「红包」/「价值N钻」文本视图),诊断用
++ (UIView *)diamondPendantView;
 
 /// 红包原生元素登记(hook AWEPlayInteractionPineappleRedPacketElement 后调用)
 + (void)noteRedPacketElement:(id)element;
