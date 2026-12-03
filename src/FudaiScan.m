@@ -316,6 +316,18 @@ static BOOL FuHookMethod(Class cls, SEL sel, NSString *prefix, IMP newImp) {
     return YES;
 }
 
+// 类型编码串只取类型字母(去掉帧长/偏移数字):"v32@0:8@16@24q32" → "v:@@@q"
+static NSString *FuEncLetters(const char *enc) {
+    if (!enc) return @"";
+    NSMutableString *out = [NSMutableString string];
+    for (const char *p = enc; *p; ++p) {
+        char c = *p;
+        if (c >= '0' && c <= '9') continue;
+        [out appendFormat:@"%c", c];
+    }
+    return out;
+}
+
 + (void)ensureRedEnvelopeRuntimeHooks {
     if (sRedEnvHookApplied) return;
     Class storeCls = objc_getClass("HTSRedEnvelopeStore");
@@ -514,6 +526,117 @@ static BOOL FuHookMethod(Class cls, SEL sel, NSString *prefix, IMP newImp) {
                     arg, comp);
             });
             FuHookMethod(fragCls, fuSel, @"fudai_orig", hFu);
+        }
+    }
+
+    // ===== Lynx JSB 桥观察(20:34 日志实锤:红包 UI 纯 Lynx 渲染——挂件
+    // IESLiveRedEnvelopeLynxView / 弹窗抢按钮 UILynxView,store=0 全程,
+    // 手动点「抢」2 次零 hook 命中 → JS 领取走 JSB,不经过 Store/APIImpl。
+    // IDA:IESLivePiper.registerHandlerBlock:forMethod:authType:(0x250b2f0c)
+    // 是直播间 Lynx 组件 JSB 注册总入口;IESLiveAioLinkStub.callLynxService:
+    // method:tag:view:params:error:(0x22a12714)是 Lynx→原生服务调用通道;
+    // 且存在 IESLiveAioLinkSendHttpRequest/Response 协议消息 → JS 大概率用
+    // 通用 HTTP 服务直发 /luckybox/receive/。挂上两个通道看全貌,关键词过滤防刷屏)
+    static NSSet *sRedEnvJsKeywords = nil;
+    static dispatch_once_t onceTok;
+    dispatch_once(&onceTok, ^{
+        sRedEnvJsKeywords = [NSSet setWithArray:
+            @[@"red", @"box", @"lucky", @"envel", @"grab", @"receive", @"http"]];
+    });
+
+    // 1) IESLivePiper.registerHandlerBlock:forMethod:authType: → JSB 方法名单
+    Class piperCls = objc_getClass("IESLivePiper");
+    if (piperCls) {
+        SEL regSel = NSSelectorFromString(@"registerHandlerBlock:forMethod:authType:");
+        Method pm = class_getInstanceMethod(piperCls, regSel);
+        if (pm) {
+            NSString *letters = FuEncLetters(method_getTypeEncoding(pm));
+            FuLog(@"[Lynx桥签名] reg=%@", letters);
+            // authType 可能是 q(long long)或 i(int),两种签名分别处理防 ABI 错配
+            if ([letters hasPrefix:@"v:@@@q"]) {
+                IMP hReg = imp_implementationWithBlock(^(id self, SEL cmd, id handler,
+                                                         id method, long long auth) {
+                    NSString *ms = [method description] ?: @"";
+                    for (NSString *k in sRedEnvJsKeywords)
+                        if ([ms rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                            FuLog(@"[Lynx桥注册] method=%@", ms); break;
+                        }
+                    ((void (*)(id, SEL, id, id, long long))objc_msgSend)(self,
+                        NSSelectorFromString(@"fudai_orig_registerHandlerBlock:forMethod:authType:"),
+                        handler, method, auth);
+                });
+                FuHookMethod(piperCls, regSel, @"fudai_orig", hReg);
+            } else if ([letters hasPrefix:@"v:@@@i"]) {
+                IMP hReg = imp_implementationWithBlock(^(id self, SEL cmd, id handler,
+                                                         id method, int auth) {
+                    NSString *ms = [method description] ?: @"";
+                    for (NSString *k in sRedEnvJsKeywords)
+                        if ([ms rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                            FuLog(@"[Lynx桥注册] method=%@", ms); break;
+                        }
+                    ((void (*)(id, SEL, id, id, int))objc_msgSend)(self,
+                        NSSelectorFromString(@"fudai_orig_registerHandlerBlock:forMethod:authType:"),
+                        handler, method, auth);
+                });
+                FuHookMethod(piperCls, regSel, @"fudai_orig", hReg);
+            }
+        }
+    }
+
+    // 2) IESLiveAioLinkStub.callLynxService:method:tag:view:params:error: → 服务调用
+    //    (tag 若为整数则签名含 q,按编码分支)
+    Class stubCls = objc_getClass("IESLiveAioLinkStub");
+    if (stubCls) {
+        SEL callSel = NSSelectorFromString(@"callLynxService:method:tag:view:params:error:");
+        Method sm = class_getInstanceMethod(stubCls, callSel);
+        if (sm) {
+            NSString *letters = FuEncLetters(method_getTypeEncoding(sm));
+            FuLog(@"[AioLink签名] call=%@", letters);
+            void (^logCall)(id, id, id) = ^(id service, id method, id params) {
+                NSString *key = [NSString stringWithFormat:@"%@%@",
+                                 [service description] ?: @"", [method description] ?: @""];
+                for (NSString *k in sRedEnvJsKeywords)
+                    if ([key rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                        FuLog(@"[AioLink调用] service=%@ method=%@ params=%@",
+                              service, method, params); break;
+                    }
+            };
+            if ([letters hasPrefix:@"v:@@@@@@"]) {
+                IMP hCall = imp_implementationWithBlock(^(id self, SEL cmd, id service,
+                                                          id method, id tag, id view,
+                                                          id params, id error) {
+                    logCall(service, method, params);
+                    ((void (*)(id, SEL, id, id, id, id, id, id))objc_msgSend)(self,
+                        NSSelectorFromString(@"fudai_orig_callLynxService:method:tag:view:params:error:"),
+                        service, method, tag, view, params, error);
+                });
+                FuHookMethod(stubCls, callSel, @"fudai_orig", hCall);
+            } else if ([letters hasPrefix:@"v:@@q@@@"]) {
+                IMP hCall = imp_implementationWithBlock(^(id self, SEL cmd, id service,
+                                                          id method, long long tag, id view,
+                                                          id params, id error) {
+                    logCall(service, method, params);
+                    ((void (*)(id, SEL, id, id, long long, id, id, id))objc_msgSend)(self,
+                        NSSelectorFromString(@"fudai_orig_callLynxService:method:tag:view:params:error:"),
+                        service, method, tag, view, params, error);
+                });
+                FuHookMethod(stubCls, callSel, @"fudai_orig", hCall);
+            }
+        }
+        // 3) IESLiveAioLinkStub.receiveLynxData:params:error:diContext: → 数据回流观察
+        SEL rcvSel = NSSelectorFromString(@"receiveLynxData:params:error:diContext:");
+        Method rm2 = class_getInstanceMethod(stubCls, rcvSel);
+        if (rm2) {
+            NSString *letters2 = FuEncLetters(method_getTypeEncoding(rm2));
+            if ([letters2 hasPrefix:@"v:@@@@"]) {
+                IMP hRcv = imp_implementationWithBlock(^(id self, SEL cmd, id data,
+                                                          id params, id err, id diCtx) {
+                    ((void (*)(id, SEL, id, id, id, id))objc_msgSend)(self,
+                        NSSelectorFromString(@"fudai_orig_receiveLynxData:params:error:diContext:"),
+                        data, params, err, diCtx);
+                });
+                FuHookMethod(stubCls, rcvSel, @"fudai_orig", hRcv);
+            }
         }
     }
 
