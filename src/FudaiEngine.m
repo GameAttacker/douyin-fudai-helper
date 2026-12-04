@@ -70,6 +70,8 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 @property (strong, nonatomic) NSDate *lastActionAt;
 @property (strong, nonatomic) NSDate *participateSince; // 本轮参与阶段起点(超时熔断用)
 @property (strong, nonatomic) NSDate *dataReadySince;  // 福袋数据首次就绪时刻(等 remain/条件填齐)
+@property (strong, nonatomic) NSDate *condWaitSince;   // 条件文本等待起点(未知/未下发条件,12-04 卡死修复)
+@property (assign, nonatomic) BOOL condPanelProbed;    // 本轮是否已为读条件开过一次福袋面板(只开一次)
 @property (assign, nonatomic) BOOL codeJoinTriggered;   // 本轮口令成功后是否已直触参与
 @property (assign, nonatomic) BOOL commentPending;      // 口令评论链路进行中(点入口→输入→发送→验证→收起),未回调前禁止推进
 @property (strong, nonatomic) NSDate *panelDelayUntil;  // 评论输入面板收起前禁止打开福袋面板(防「取消」/toggle 互相误关)
@@ -122,9 +124,9 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     FuSetQuietLog(cfg.quietLog);
     [FudaiScan setDanmakuInferAllowed:cfg.danmakuInfer];
     [[FudaiProbe shared] runAsync];
-    FuLog(@"开关:关注=%d 分享=%d 粉丝团=%d 花钻=%d(上限%ld) 秒抢=%d 静默=%d",
-          cfg.autoFollow, cfg.autoShare, cfg.autoJoinFansClub, cfg.allowDiamondSpend,
-          (long)cfg.maxDiamondCost, cfg.instantGrab, cfg.quietLog);
+    FuLog(@"开关:口令=%d 关注=%d 分享=%d 粉丝团=%d 花钻=%d(上限%ld) 秒抢=%d 静默=%d",
+          cfg.codeCommentAuto, cfg.autoFollow, cfg.autoShare, cfg.autoJoinFansClub,
+          cfg.allowDiamondSpend, (long)cfg.maxDiamondCost, cfg.instantGrab, cfg.quietLog);
 
     // 静默监控 3s 一拍;进直播间后由 reschedule 切到 0.5s / 0.24s
     [self reschedule:3.0];
@@ -295,6 +297,8 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     self.sentCode = nil;
     self.actionStep = 0;
     self.dataReadySince = nil;
+    self.condWaitSince = nil;
+    self.condPanelProbed = NO;
     self.participateSince = nil;
     self.codeJoinTriggered = NO;
     self.commentPending = NO;
@@ -468,6 +472,8 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
             self.actionStep = 0;
             self.sentCode = nil;
             self.dataReadySince = nil;
+            self.condWaitSince = nil;
+            self.condPanelProbed = NO;
             self.participateSince = nil;
             self.codeJoinTriggered = NO;
             self.commentPending = NO;
@@ -531,11 +537,14 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     // 创建面板。规则收紧:codeText/code 不再参与就绪判定(它可能是公屏噪音),
     // 剩余秒没填齐且模型条件也为空 → 一律视为未就绪。真实福袋的剩余秒实测
     // 秒级填齐(181/399/170),填不齐说明没有可参与的福袋,等到超时划走。
+    // 12-04 补充:pending=1(条件模型在手、文本未下发)不算「无数据」——
+    // 否则 remain=-1 的纯口令福袋会被本闸门抢先按「数据未就绪」划走,
+    // 走不到下方 pending 闸门的「开面板刷数据」逻辑。
     BOOL noData = [snap[@"remain"] integerValue] < 0 &&
                   ![snap[@"conditionText"] length] &&
                   ![snap[@"follow"] boolValue] &&
                   ![snap[@"share"] boolValue] && ![snap[@"fansClub"] boolValue] &&
-                  ![snap[@"unknown"] boolValue];
+                  ![snap[@"unknown"] boolValue] && ![snap[@"pending"] boolValue];
     if (noData) {   // hasModel 与「仅浮标可见」两种进 Analyze 的路径都要等数据
         if (!self.dataReadySince) self.dataReadySince = [NSDate date];
         NSTimeInterval waited = [[NSDate date] timeIntervalSinceDate:self.dataReadySince];
@@ -561,38 +570,56 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     }
     self.dataReadySince = nil;
 
-    // 条件解析未完成的等待(17:05 实测):剩余已读出但 conditionsArray 还没解析完
-    // (未知=1 且口令=0 的半就绪态),直接判条件会被「500s 过滤/未知条件」提前划走,
-    // 用户看到的就是「没等福袋反应过来就切走了」。给足 进房等数据 参数的窗口。
+    // 条件数据等待(17:05 + 12-04 两次实测):
+    // ① 12-04 卡死根因:纯口令福袋 conditionsArray=[type=3(content 空), type=6],
+    //    旧逻辑把空文本标 unknown,而等待计时器复用 dataReadySince——上一闸门
+    //    每拍都把它清零,这里再重新计时,超时分支永远走不到,引擎卡死在
+    //    「解析条件」,口令永远发不出去。改用独立的 condWaitSince 计时。
+    // ② type=3 是官方「发口令」条件(0.7.20 实测 content 即口令文本),
+    //    content 空只是数据未下发(pending),不是无法识别;真正的 unknown 只留给
+    //    有文本但不认识的条件。等待期间开一次福袋面板触发 H5 实时刷新
+    //    (JSB real_time_refresh),口令文本常随面板数据下发。
     if ([snap[@"hasModel"] boolValue] &&
-        [snap[@"unknown"] boolValue] && ![snap[@"code"] boolValue]) {
-        if (!self.dataReadySince) self.dataReadySince = [NSDate date];
-        NSTimeInterval waited = [[NSDate date] timeIntervalSinceDate:self.dataReadySince];
-        if (waited < MAX(cfg.bagDetectDelaySec, 5)) {
-            [self logOnce:@"福袋条件解析中(存在未知条件),等待数据…"];
+        ([snap[@"unknown"] boolValue] || [snap[@"pending"] boolValue])) {
+        if (!self.condWaitSince) self.condWaitSince = [NSDate date];
+        NSTimeInterval waited = [[NSDate date] timeIntervalSinceDate:self.condWaitSince];
+        NSTimeInterval baseWait = MAX(cfg.bagDetectDelaySec, 5);
+        BOOL pendingOnly = [snap[@"pending"] boolValue] && ![snap[@"unknown"] boolValue];
+        if (pendingOnly && waited >= baseWait && !self.condPanelProbed) {
+            self.condPanelProbed = YES;
+            self.condWaitSince = [NSDate date];
+            [FudaiScan v2OpenLotteryPanel];   // 触发 H5 数据刷新,口令文本随面板加载下发
+            [self logOnce:@"条件文本未下发,打开福袋面板刷新数据…"];
             return;
         }
-        // 超时仍未解析完:按现有快照继续判(保底,不无限等)
+        NSTimeInterval maxWait = self.condPanelProbed ? baseWait + 8.0 : baseWait;
+        if (waited < maxWait) {
+            [self logOnce:@"福袋条件解析中(等待口令文本下发)…"];
+            return;
+        }
+        // 超时仍未就绪:按现有快照继续判(保底,不无限等)
     }
+    self.condWaitSince = nil;
+    self.condPanelProbed = NO;
     self.dataReadySince = nil;
 
     // 条件行节流(解析条件每拍重跑会刷屏)。
     // 签名不含剩余秒数(它每秒必变);条件组合没变时 10s 才重打一条。
     {
-        NSString *condSig = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%@|%@",
+        NSString *condSig = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%@|%@|%@",
                              snap[@"code"], snap[@"follow"], snap[@"share"],
                              snap[@"fansClub"], snap[@"fansLevel"],
-                             snap[@"diamondCost"], snap[@"unknown"]];
+                             snap[@"diamondCost"], snap[@"unknown"], snap[@"pending"]];
         static NSString *lastCondSig = nil;
         static NSDate *lastCondLogAt = nil;
         NSDate *nowC = [NSDate date];
         BOOL changed = ![condSig isEqualToString:lastCondSig ?: @""];
         if (changed || !lastCondLogAt ||
             [nowC timeIntervalSinceDate:lastCondLogAt] >= 10.0) {
-            FuLog(@"第 %ld 轮条件:剩余=%@ 口令=%@ 关注=%@ 分享=%@ 粉丝团=%@(等级%@ 需钻%@) 未知=%@",
+            FuLog(@"第 %ld 轮条件:剩余=%@ 口令=%@ 关注=%@ 分享=%@ 粉丝团=%@(等级%@ 需钻%@) 未知=%@ 待=%@",
                   (long)self.bagRound, snap[@"remain"], snap[@"code"], snap[@"follow"],
                   snap[@"share"], snap[@"fansClub"], snap[@"fansLevel"],
-                  snap[@"diamondCost"], snap[@"unknown"]);
+                  snap[@"diamondCost"], snap[@"unknown"], snap[@"pending"]);
             lastCondSig = condSig;
             lastCondLogAt = nowC;
         }
@@ -638,6 +665,11 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     // 6/7:逐条件按开关判定,任一不满足立刻划走
     if ([snap[@"unknown"] boolValue]) {
         [self swipeAway:@"存在无法识别的福袋条件"]; return;
+    }
+    // 条件存在但文本(口令)始终没下发:纯口令福袋没口令文本发不了评论,
+    // 盲点参与按钮必败。等满两段窗口(含面板刷新)仍空 → 放弃本房。
+    if ([snap[@"pending"] boolValue]) {
+        [self swipeAway:@"口令文本长时间未下发,跳过本房"]; return;
     }
     if ([snap[@"follow"] boolValue] && !cfg.autoFollow) {
         [self swipeAway:@"需关注但「关注自动点」未开"]; return;

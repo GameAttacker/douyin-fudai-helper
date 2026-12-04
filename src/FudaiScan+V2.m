@@ -165,20 +165,18 @@ static NSInteger FuV2DiamondCostOf(id cond) {
     if (!codeText.length) codeText = [FudaiScan extractCodeQuiet:YES];
 
     NSArray *conds = hasModel ? [FudaiScan currentLotteryConditions] : nil;
-    BOOL code = NO, follow = NO, share = NO, fans = NO, unknown = NO;
+    BOOL code = NO, follow = NO, share = NO, fans = NO, unknown = NO, pending = NO;
     NSInteger cost = 0, level = 0;
     NSMutableArray *texts = [NSMutableArray array];
     NSString *modelCode = nil;   // 从条件模型直接提取的口令(不依赖浮动视图渲染)
     for (id cond in conds ?: @[]) {
         NSString *text = FuV2CondText(cond);
-        // 「手动参与」/type=6 是「点参与按钮」的动作提示,不是需要处理的条件,忽略。
-        // 官方 conditionsArray 里常和真实口令条件并存,误判为 unknown 会导致整轮被划走。
+        // type=6 是「手动参与/点参与按钮」的动作提示,不是需要处理的条件,忽略。
         NSInteger ctype = -1;
         @try { id tv = [cond valueForKey:@"type"]; if ([tv respondsToSelector:@selector(integerValue)]) ctype = [tv integerValue]; } @catch (NSException *e) { }
         BOOL isManual = (ctype == 6) || [text rangeOfString:@"手动参与"].location != NSNotFound ||
                         [text rangeOfString:@"点击参与"].location != NSNotFound;
         if (isManual) continue;
-        if (text.length) [texts addObject:text];
         NSInteger c = FuV2DiamondCostOf(cond);
         if (c > cost) cost = c;
         @try {
@@ -187,15 +185,22 @@ static NSInteger FuV2DiamondCostOf(id cond) {
                 level = [lv integerValue];
             }
         } @catch (NSException *e) { }
-        if ([text rangeOfString:@"关注"].location != NSNotFound) follow = YES;
-        else if ([text rangeOfString:@"粉丝团"].location != NSNotFound) fans = YES;
-        else if ([text rangeOfString:@"分享"].location != NSNotFound) share = YES;
-        else if ([text rangeOfString:@"口令"].location != NSNotFound ||
-                 [text rangeOfString:@"评论"].location != NSNotFound ||
-                 [text rangeOfString:@"发送"].location != NSNotFound) {
+        // 12-04 实测:纯口令福袋 conditionsArray=[type=3(content 空), type=6],
+        // type=3 就是「发口令」条件(0.7.20 实测 content 即口令),content 空
+        // 只是数据未下发。空文本条件标 pending(待数据)而不是 unknown——
+        // 误标 unknown 曾让引擎卡死在「解析条件」永远发不出口令。
+        if (!text.length) { pending = YES; continue; }
+        [texts addObject:text];
+        if (ctype == 3 ||
+            [text rangeOfString:@"口令"].location != NSNotFound ||
+            [text rangeOfString:@"评论"].location != NSNotFound ||
+            [text rangeOfString:@"发送"].location != NSNotFound) {
             code = YES;
             if (!modelCode.length) modelCode = FuV2CodeTextOfCond(cond);
         }
+        else if ([text rangeOfString:@"关注"].location != NSNotFound) follow = YES;
+        else if ([text rangeOfString:@"粉丝团"].location != NSNotFound) fans = YES;
+        else if ([text rangeOfString:@"分享"].location != NSNotFound) share = YES;
         else unknown = YES;
     }
     // 口令文本兜底:浮动视图/可见文本都没渲染时,直接用条件模型里的 content/desc。
@@ -213,6 +218,7 @@ static NSInteger FuV2DiamondCostOf(id cond) {
     snap[@"fansLevel"] = @(level);
     snap[@"diamondCost"] = @(cost);
     snap[@"unknown"] = @(unknown);
+    snap[@"pending"] = @(pending);   // 条件存在但文本(口令)未下发 = 数据未就绪
     snap[@"conditionText"] = [texts componentsJoinedByString:@";"];
     return snap;
 }
