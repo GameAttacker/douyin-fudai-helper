@@ -77,6 +77,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
 
 @property (strong, nonatomic) NSDate *drawWaitUntil;   // 开奖后等待截止(阶段B) / 等开奖安全网(阶段A)
 @property (strong, nonatomic) NSDate *drawRemainNilSince; // 等开奖期倒计时连续读不到的起点(模型失效检测)
+@property (assign, nonatomic) NSInteger drawnStreak;   // 开奖信号防抖连击计数(倒计时大时需连续 2 拍)
 @property (assign, nonatomic) BOOL awaitingDraw;       // YES=阶段A等开奖(倒计时读官方实时) NO=阶段B开奖后等待
 @property (strong, nonatomic) NSDate *notLiveSince;    // 连续"非直播间"起点(leaveRoom 防抖)
 @property (copy, nonatomic) NSString *lastJoinLid;     // 最近参与福袋身份三分量(跨房间保留,防误判换房后重复发口令)
@@ -750,8 +751,20 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
         if (!self.participateSince) self.participateSince = [NSDate date];
         NSTimeInterval spent = [[NSDate date] timeIntervalSinceDate:self.participateSince];
         if (spent > 20.0) {
-            FuLogKey(@"参与超时 %.0fs,放弃本房换下一间", spent);
-            [self swipeAway:@"参与超时(面板/按钮长时间点不中)"];
+            // 模型 ordered 滞后兜底(07:26 实测):面板 DOM 明明写着「已参与」,
+            // 模型 ordered 却 20s+ 不刷新 → 被当失败划走,错过真实开奖。
+            // 熔断前先问一次面板;确认已参与则补收口进开奖等待。
+            __weak typeof(self) weak = self;
+            [FudaiScan checkPanelAlreadyJoined:^(BOOL joined) {
+                if (weak.stage != FuV2StageParticipate) return;   // 已被其他路径处理
+                if (joined) {
+                    FuLogKey(@"面板显示「已参与」,确认参与成功(模型 ordered 滞后)");
+                    [weak confirmJoined];
+                } else {
+                    FuLogKey(@"参与超时 %.0fs,放弃本房换下一间", spent);
+                    [weak swipeAway:@"参与超时(面板/按钮长时间点不中)"];
+                }
+            }];
             return;
         }
         // 等评论输入面板收起后再开福袋面板:面板 toggle 与「取消」收起互相误关
@@ -793,6 +806,7 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
     self.drawWaitUntil = [[NSDate date] dateByAddingTimeInterval:620.0]; // 比只抢500s上限多2分钟的兜底
     self.awaitingDraw = YES;
     self.drawRemainNilSince = nil;
+    self.drawnStreak = 0;
     self.drawReported = NO;
     self.lastWaitRemain = 0;    // 清倒计时回跳检测基准
     self.stage = FuV2StageDrawWait;
@@ -849,7 +863,23 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
         // 开奖信号:快照 drawn,或 8s 内出现过 JSB 开奖事件(get_result_extra_info)。
         // 事件必须叠加「倒计时已归零/读不到」门槛:用户手动翻开奖面板也会拉一次结果,
         // 单靠事件会把没开完奖的房间提前送进阶段B划走。
-        BOOL drawFired = drawn || ([FudaiScan drawEventRecently:8.0] && remainNow <= 3);
+        // 防抖(07:26 实测):官方倒计时仍 >30s 时,单拍 drawn/模型消失只是 H5 面板
+        // 刷新重建模型的瞬时抖动——163s 倒计时中被误判开奖 → 假开新轮 → 对已参与
+        // 福袋再走参与流程 → 面板「已参与」点不出按钮 → 20s 超时划走,错过真实开奖。
+        // 倒计时大时连续 2 拍(≤1s 间隔)才认开奖,真实开奖最多延迟 1s。
+        BOOL modelGone = ![snap[@"hasModel"] boolValue];
+        BOOL rawDrawn = [snap[@"drawn"] boolValue] ||
+                        (modelGone && self.lastWaitRemain <= 30);
+        if (rawDrawn && self.lastWaitRemain > 30) {
+            self.drawnStreak += 1;
+            if (self.drawnStreak < 2) {
+                [self logCountdown:@"开奖信号疑似刷新抖动,复查中" remain:999];
+                return;
+            }
+        } else {
+            self.drawnStreak = 0;
+        }
+        BOOL drawFired = rawDrawn || ([FudaiScan drawEventRecently:8.0] && remainNow <= 3);
         if (!drawFired) {
             // 纠偏守卫:本房从未参与过(roundJoined=NO 且参与计数 0)却处于等开奖,
             // 必是旧签名捷径/幽灵模型误入——开奖永远等不到,立即换房
@@ -970,6 +1000,16 @@ static NSArray *FuV2LiveEndedKeys(void) { return @[@"直播已结束", @"下场�
         // 分量级比对(见 snapshotSameAs 注释):整串签名会被 refresh=1 重建模型时的
         // 读数抖动误判成「新福袋」,对已参与福袋重复发口令。
         BOOL sameBag = [self roundIsSameBag:snap];
+        // 07:26 实测补充:发现福袋时模型可能还是上个房间的残影/未就绪态,
+        // roundSig 存错签名;而 confirmJoined 记录的 lastJoin* 是数据就绪时的签名。
+        // 快照与「本房刚参与过的福袋」签名一致 → 必是同一个福袋,绝不认新轮
+        // (否则假开新轮 → 对已参与福袋再走参与 → 面板「已参与」点不出 → 20s 划走)。
+        if (!sameBag && self.joinedInRoom > 0 && self.lastJoinAt &&
+            [[NSDate date] timeIntervalSinceDate:self.lastJoinAt] < 620.0 &&
+            [self snapshotSameAs:snap lid:self.lastJoinLid cond:self.lastJoinCond code:self.lastJoinCode]) {
+            FuLog(@"快照与刚参与的福袋签名一致,判定同一福袋,不认新轮");
+            sameBag = YES;
+        }
         // 本轮刚参与、数据模型仍是「已参与且未开奖」→ 就是当前这个福袋在等开奖,
         // 不是新福袋。必须满足「签名变了」且「不是本轮已参与态」才认新轮。
         BOOL thisRoundOrdered = [snap[@"ordered"] integerValue] == 1;

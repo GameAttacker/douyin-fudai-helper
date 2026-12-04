@@ -875,6 +875,26 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
     }];
 }
 
+// 询问 H5 面板是否已处于「已参与」态:面板正文剔除「N人已参与」计数后,
+// 仍含独立的「已参与」字样即为本人已参与。
+// 07:26 实测:数据模型 ordered 滞后 20s+ 不刷新,而面板 DOM 一目了然——
+// 参与超时熔断前先问一次面板,避免把已参与的福袋当失败划走、错过真实开奖。
++ (void)checkPanelAlreadyJoined:(void (^)(BOOL joined))done {
+    if (![self lotteryPanelShowing]) { done(NO); return; }
+    NSString *js = @"(function(){var b=document.body;"
+        "var t=b?(b.innerText||b.textContent||''):'';"
+        "t=t.replace(/\\s+/g,' ').replace(/[0-9]*人已参与/g,'');"
+        "return t.indexOf('已参与')>=0?'YES':'NO';})()";
+    [self evalJSInPanelWebViews:js
+                     completion:^(NSString *desc, id result) {
+        if ([result isKindOfClass:[NSString class]]) {
+            done([(NSString *)result isEqualToString:@"YES"]);
+        } else {
+            done(NO);   // nf/none:面板不在或读不到,按未参与处理
+        }
+    }];
+}
+
 // H5 面板 DOM 文本 dump(30s 节流):直接看 H5 页面里有什么文本,
 // 对 WebView 面板比 a11y dump 有效得多——参与按钮的真实文案一目了然。
 + (void)dumpPanelDomOnce {    if (![self lotteryPanelShowing]) return;

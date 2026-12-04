@@ -103,6 +103,9 @@ extern BOOL FuIsOwnChrome(UIView *view);
 + (void)dismissLotteryResultPopupViaJS;
 /// 开奖瞬间的强制关闭:0 节流,回调告知是否真的点到(known=YES),供引擎触发新一轮判定
 + (void)dismissLotteryResultPopupForce:(void (^)(BOOL clicked))done;
+/// 询问 H5 面板是否已处于「已参与」态(剔除「N人已参与」计数后仍含「已参与」字样);
+/// 面板不在或读不到回调 NO。参与超时熔断前调用,防把已参与福袋当失败划走。
++ (void)checkPanelAlreadyJoined:(void (^)(BOOL joined))done;
 
 /// 0.7.25 多条件福袋:当前福袋无法自动完成的条件描述(nil=全部可自动处理或字段未就绪)。
 /// 分类依据官方 description_p/内容:口令评论→自动发;关注→自动点(看 autoFollow 开关);
